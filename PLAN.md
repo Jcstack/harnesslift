@@ -549,7 +549,7 @@ References: [OpenAI Prompt Caching](https://developers.openai.com/api/docs/guide
 - [x] Fix the status-line adapter reporting unknown post-compaction usage as zero. Local synthetic checks preserve null until all input counters are available; the [three-platform gate](https://github.com/Jcstack/harnesslift/actions/runs/41446391248) passed and the adapter was installed without restarting services. HUD 0.8.0 separately returned zero without a hint and used a synthetic post-compact token hint when supplied; the result does not cover other plugins or full UI behavior.
 - [x] Restore readable operation names and retain fitting instance prefixes for excessively long gateway MCP names in an experimental candidate. Real Claude, synthetic same-name tools, and mid-session handoff tests passed. Special naming, extreme lengths, real plugins, and cross-platform publication require separate validation; see [COMMUNITY_REVIEW.md](COMMUNITY_REVIEW.md).
 - [ ] Establish which Claude internal statistics and startup settings can be modified; do not fabricate Anthropic account state or fill gaps with incorrect alias data. <!-- P2.17 -->
-- [ ] Run locked real-client, protocol, and three-platform gates for new Claude Code/Codex versions, evaluating model and client updates separately. <!-- P2.18 -->
+- [x] Run locked real-client, protocol, and three-platform gates for new Claude Code/Codex versions, evaluating model and client updates separately. <!-- P2.18 -->
 
 Acceptance: an actual flow plus permission/error negative cases for each capability; report plugin compatibility by version and scenario without unlimited guarantees for future plugins.
 
@@ -564,7 +564,7 @@ Acceptance: an actual flow plus permission/error negative cases for each capabil
 - [ ] Verify actual PDF, image input/generation/editing, dimensions, and transparency contracts, distinguishing provider originals from local transformations. <!-- P3.03 -->
 - [ ] Extend scoped browser and selected-window flows while preserving observation lifetime, coordinates, action limits, and permission boundaries. Do not connect the everyday browser or open the full desktop without authorization. <!-- P3.04 -->
 - [ ] Separately test Realtime, GPT-Live, full duplex, video/screen streams, and mid-turn steering. Retain both the successful Live creation and failed media test; these do not establish availability. <!-- P3.05 -->
-- [ ] Design adaptations around Claude Code tool and interaction boundaries without replacing the harness with an additional Codex coding agent. <!-- P3.06 -->
+- [x] Design adaptations around Claude Code tool and interaction boundaries without replacing the harness with an additional Codex coding agent. <!-- P3.06 -->
 
 Acceptance: the model receives actual input, executes authorized tools, and returns correct results; media contains real data; interrupted, denied, and cancelled streams close correctly. Explicitly retain prerequisites for unknown permissions or unavailable upstream features.
 

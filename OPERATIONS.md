@@ -85,7 +85,11 @@ parallel control used a canonical one. The fixture now resolves its root,
 records only fixed pre-hook decisions and checks both Windows temporary
 directory sources. It requires explicit approval of one owned target and
 explicit denial of a different one. No user permission settings are changed.
-This observation by itself cannot attribute all Windows denials to path aliases.
+The [updated Windows installation gate](https://github.com/Jcstack/harnesslift/actions/runs/50793298561/job/156748721304)
+passed. It recorded one approval for the owned target in each path control,
+no approvals for the other target and no repeated effect across both
+23-case stream matrices. These controls do not establish the cause of
+every Windows denial or cover interactive policy for a real account.
 
 ## Earlier operator evidence
 

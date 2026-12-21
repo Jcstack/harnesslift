@@ -39,6 +39,21 @@ test failed intermittently on both unmodified and patched sources, followed
 by a passing full run. Its race remains open. All of these checks are distinct
 from real subscription, operating-system login and plugin acceptance.
 
+### Client and protocol evidence
+
+The locked 2.1.353 client ran against synthetic inference on
+[macOS](https://github.com/Jcstack/harnesslift/actions/runs/50788329866/job/156731941566),
+[Linux](https://github.com/Jcstack/harnesslift/actions/runs/50793298561/job/156748721226)
+and [Windows](https://github.com/Jcstack/harnesslift/actions/runs/50793298561/job/156748721112).
+The v8.1.33 source profile also passed the installed contracts on
+[macOS](https://github.com/Jcstack/harnesslift/actions/runs/50788329866/job/156731941954),
+[Linux](https://github.com/Jcstack/harnesslift/actions/runs/50793298561/job/156748721410)
+and [Windows](https://github.com/Jcstack/harnesslift/actions/runs/50793298561/job/156748721304).
+These links identify individual jobs at their tested revisions. Earlier
+Windows failures and fixes are retained in [operations](OPERATIONS.md#windows-test-controls).
+The 2.1.316 compatibility controls and the [subscription probes](REASONING_MODES.md#checks-and-troubleshooting)
+were local. A new revision still needs its own CI result.
+
 ## P0 · Availability and incident investigation
 
 | Plan item | State | Evidence | Outcome and next check |
@@ -52,7 +67,7 @@ from real subscription, operating-system login and plugin acceptance.
 | [P0.07](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L311) | Unknown | [test_trace_link_fixture](tests/test_trace_link_fixture.py), [STREAMING](STREAMING.md) | The earlier long interruption predates the observer. Similar timestamps cannot identify a common request or physical hop. Use bounded trace links for later occurrences. |
 | [P0.08](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L312) | Verified | [test_diagnostics](tests/test_diagnostics.py), [diagnostics](diagnostics.py) | Compare maximum read-gap buckets for completed and failed streams. Longer successes and shorter failures contradict a universal 30-second rule. EOF and stalled connections remain distinct. |
 | [P0.09](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L352) | Partial | [INGRESS_MIGRATION](INGRESS_MIGRATION.md), [probe_settings_handoff](tests/probe_settings_handoff.py) | New clients can use a guarded listener. The safe legacy procedure requires idle clients. No environment edit or existing socket takeover is attempted. |
-| [P0.10](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L358) | Unknown | [probe_interactive_tool_cancel](tests/probe_interactive_tool_cancel.py), [probe_parallel_stream](tests/probe_parallel_stream.py) | Clean-home Ctrl-C and interrupted-tool resume controls isolate client behavior. The older existing-home timeout lacks a safe, reproducible attribution. |
+| [P0.10](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L358) | Unknown | [probe_interactive_tool_cancel](tests/probe_interactive_tool_cancel.py), [probe_parallel_stream](tests/probe_parallel_stream.py) | [Controlled PTY shutdown](STREAMING.md#interactive-fixture-shutdown-on-macos) fixed a separate interactive cleanup race. The older noninteractive timeout with an existing home remains unattributed. |
 | [P0.11](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L359) | Partial | [probe_stream_keepalive](tests/probe_stream_keepalive.py), [probe_native_compact_progress](tests/probe_native_compact_progress.py) | Test keepalive during delays and cancellation on an active stream. Real long waits and a missing upstream terminator require separate provider evidence. |
 | [P0.12](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L362) | Partial | [probe_opaque_reasoning_stream](tests/probe_opaque_reasoning_stream.py), [probe_claude_stream_safety](tests/probe_claude_stream_safety.py) | Separate terminal errors, cancellation, absent terminators and partial reasoning. Count owned effects under interruption. Earlier real incidents and provider effects remain unresolved. |
 | [P0.13](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L364) | Blocked | [probe_response_resume_route](tests/probe_response_resume_route.py), [API_ROUTE_RESEARCH](API_ROUTE_RESEARCH.md) | The subscription control cannot establish cursor resume. No project key, paid request, changed retention policy or automatic session migration. |
@@ -98,7 +113,7 @@ from real subscription, operating-system login and plugin acceptance.
 | [P2.15](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L523) | Partial | [probe_statusline_scope](tests/probe_statusline_scope.py), [probe_composed_settings](tests/probe_composed_settings.py) | Respect project and linked-worktree precedence. Skip uncertain adaptations instead of overwriting local choices. Policy changes during a session and Windows terminals need validation. |
 | [P2.16](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L528) | Partial | [probe_hud_guarded_git](tests/probe_hud_guarded_git.py), [probe_hud_node_fallback](tests/probe_hud_node_fallback.py) | Retain version-specific opt-in checks and disabled ordinary Git integration. Recheck every upstream HUD revision and Windows account before extending support. |
 | [P2.17](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L531) | Partial | [probe_picker_reload](tests/probe_picker_reload.py), [probe_settings_handoff](tests/probe_settings_handoff.py), [USAGE](USAGE.md) | Test startup and reload separately. No fabricated Anthropic prices, account identity or internal alias usage. Native account panels have independent limits. |
-| [P2.18](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L532) | Partial | [ci](.github/workflows/ci.yml), [reviewed_install](tests/reviewed_install.py), [package-lock](tests/claude-client/package-lock.json) | Pin Claude Code 2.1.353, retain the 2.1.316 mode control and test the v8.1.33 catalog separately. Require three-platform checks at the exact pushed revision. |
+| [P2.18](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L532) | Verified | [ci](.github/workflows/ci.yml), [reviewed_install](tests/reviewed_install.py), [package-lock](tests/claude-client/package-lock.json) | Run the pinned 2.1.353 client across macOS, Linux and Windows. Keep the older client checks and actual subscription requests separate from three-platform synthetic results. |
 
 ## P3 · Complementary tools and media
 
@@ -109,7 +124,7 @@ from real subscription, operating-system login and plugin acceptance.
 | [P3.03](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L544) | Partial | [probe_native_mcp_client](tests/probe_native_mcp_client.py), [test_native_capabilities](tests/test_native_capabilities.py), [NATIVE_TOOLS](NATIVE_TOOLS.md) | Inspect synthetic PDFs, images and native output shape. Real generation, editing, transparency and provider-original dimensions require authorized media calls. |
 | [P3.04](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L545) | Partial | [test_desktop_scope](tests/test_desktop_scope.py), [BROWSER](BROWSER.md) | Keep window, coordinate, lifetime and action limits explicit. No personal browser or whole-desktop access. Additional real browser and selected-window acceptance needs consent. |
 | [P3.05](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L546) | Blocked | [probe_live_route](tests/probe_live_route.py), [STREAMING](STREAMING.md) | Retain successful Live creation and the failed media sample separately. Full duplex, video, screen capture and mid-turn steering need distinct live routes. |
-| [P3.06](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L547) | Partial | [probe_reasoning_modes](tests/probe_reasoning_modes.py), [NATIVE_TOOLS](NATIVE_TOOLS.md) | Claude owns invocation, delegation and permissions. Modes use gateway controls and native tools use opt-in MCP. Client interaction limits still constrain realtime work. |
+| [P3.06](https://github.com/Jcstack/harnesslift/blob/066e92bf5f7f664ea5b600d837ee609a3c9b24fb/PLAN.md#L547) | Verified | [probe_reasoning_modes](tests/probe_reasoning_modes.py), [NATIVE_TOOLS](NATIVE_TOOLS.md), [REASONING_MODES](REASONING_MODES.md) | The design keeps Claude in control of invocation, delegation and permissions. Launch modes use gateway controls and optional native tools use MCP. Realtime acceptance stays separate. |
 
 ## P4 · Model and harness quality
 

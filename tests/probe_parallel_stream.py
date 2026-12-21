@@ -48,19 +48,29 @@ def terminal_client(command, work, env):
     return process, master
 
 
-def terminate_owned_client(process, terminal_master):
+def terminate_owned_client(process, terminal_master, *, close_terminal=False):
     """Clean up only our child; do not mask an earlier fixture failure."""
     try:
-        if terminal_master is not None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                if process.poll() is None:
-                    process.kill()
-        else:
-            process.kill()
+        if process.poll() is None:
+            if terminal_master is not None:
+                try:
+                    if os.getpgid(process.pid) == process.pid and process.pid != os.getpgrp():
+                        os.killpg(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
+                except (ProcessLookupError, PermissionError):
+                    if process.poll() is None:
+                        process.kill()
+            else:
+                process.kill()
     except (ProcessLookupError, PermissionError):
         pass
+    finally:
+        # A full interactive client can be exiting but still waiting for
+        # the terminal peer. Close the owned end before waiting for it.
+        # Pipe-based callers retain ownership unless they opt in.
+        if close_terminal and terminal_master is not None:
+            os.close(terminal_master)
     try:
         process.communicate(timeout=10)
     except subprocess.TimeoutExpired:

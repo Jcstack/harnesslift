@@ -275,9 +275,10 @@ def main() -> None:
                 try:
                     process.wait(timeout=3)
                 except subprocess.TimeoutExpired:
-                    cleanup_ok = terminate_owned_client(process, master)
+                    terminal, master = master, None
+                    cleanup_ok = terminate_owned_client(process, terminal, close_terminal=True)
             if slave is not None: os.close(slave)
-            os.close(master)
+            if master is not None: os.close(master)
             server.shutdown(); server.server_close(); thread.join(timeout=2)
             if not cleanup_ok and sys.exc_info()[0] is None:
                 raise RuntimeError("Synthetic client cleanup did not complete")

@@ -18,6 +18,26 @@ Neither the physical hop nor the cause of earlier EOFs, TLS failures and the
 isolated Windows 502 can be reconstructed from timing alone. Use the
 [aggregate view](SESSION_AUDIT.md#aggregate-incident-view) for new evidence.
 
+## Interactive fixture shutdown on macOS
+
+One extended run completed cancellation and same-process continuation, then
+timed out waiting for the owned interactive process to exit. In an isolated
+50-case repetition with Claude Code 2.1.353, five cleanup waits reached the
+10-second limit. The terminal had no pending readable bytes at the sampled
+signal boundary. An independent check observed a delayed child exit just
+after the parent released its PTY master.
+
+The [test cleanup helper](tests/probe_parallel_stream.py) now lets callers
+transfer ownership of the terminal descriptor. It releases that descriptor
+before waiting and retains the timeout. A group signal requires the child
+to lead its own group. Pipe callers keep their descriptors by default.
+[Ordering tests](tests/test_terminal_cleanup.py) cover already-exited
+children, ownership and failed waits. All 50 post-change repetitions passed,
+including 44 active Ctrl-C cases and six other interrupt or backoff controls.
+The endpoints and homes were disposable. This finding concerns teardown
+after a test. The earlier noninteractive timeout with an existing home and
+the causes of historical provider disconnects remain unresolved.
+
 ## Historical baselines
 
 Checked 2026-10-30 with Claude Code 2.1.314 and CLIProxyAPI 8.0.46. Claude Code remains the harness; OpenAI supplies model inference through the local HTTP bridge. Three different capabilities are often called “live stream”:

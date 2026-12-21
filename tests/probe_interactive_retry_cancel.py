@@ -92,13 +92,9 @@ def main():
             def stop_client():
                 nonlocal master
                 server.release.set()
-                try:
-                    if process.poll() is None and not terminate_owned_client(process, master):
-                        raise RuntimeError("The owned interactive client did not stop")
-                finally:
-                    if master is not None:
-                        os.close(master)
-                        master = None
+                terminal, master = master, None
+                if not terminate_owned_client(process, terminal, close_terminal=True):
+                    raise RuntimeError("The owned interactive client did not stop")
 
             # Stop the writer before removing its home or shutting down its gateways.
             stack.callback(stop_client)
