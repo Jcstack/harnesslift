@@ -91,6 +91,16 @@ no approvals for the other target and no repeated effect across both
 23-case stream matrices. These controls do not establish the cause of
 every Windows denial or cover interactive policy for a real account.
 
+The [Windows extended run](https://github.com/Jcstack/harnesslift/actions/runs/50798689415/job/156766963079)
+at `98f92e3` passed the installed launch controls but timed out waiting for
+a synthetic background reply. Reading the diagnostic log then failed on a
+UTF-8 closing quote under Windows cp1252. The [fixture](tests/smoke_managed_runtime.py)
+now captures bytes, decodes diagnostics explicitly and reports only known
+categories. Both the foreground client and its isolated supervisor use the
+canonical temporary path. The main installation check requires the specific
+background request at the fake origin and the corresponding assistant reply
+in the correct session. A decoding fix alone cannot explain that timeout.
+
 ## Earlier operator evidence
 
 Checked 2026-10-30. Existing user sessions and the authenticated service remained running. Temporary proxies received only a private localhost client key. No OAuth file, OpenAI project key, raw user transcript or production trading file entered these tests or this repository.

@@ -408,10 +408,12 @@ Proxy processes start in their own private runtime directories so they do not
 automatically load a user's project `.env`. Claude Code still starts in the
 requested project. Background fixtures use a separate `CLAUDE_CONFIG_DIR`
 [supervisor instance](https://code.claude.com/docs/en/agent-view#where-state-is-stored).
-The warm-supervisor test records a real background model reply after starting
-that supervisor with a deliberately wrong gateway, then dispatching with the
-private per-session profile. It tests routing/reply delivery, not the mock
-model's task-state classification.
+The installation suite starts its own supervisor with a deliberately wrong
+gateway, then dispatches with the private per-session profile. A real Claude
+client must reach the fake origin with the second prompt and record its
+assistant reply in that specific session. A ready status or an unrelated
+request alone cannot pass the check. See the
+[Windows test controls](OPERATIONS.md#windows-test-controls).
 
 ## Acceptance scope
 

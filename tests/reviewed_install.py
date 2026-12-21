@@ -57,6 +57,9 @@ def verify(bundle: Path, *, extended: bool):
         check(python, "-I", root / "bridge_models.py", "verify")
         for alias in install.COMMAND_NAMES:
             check(commands / (alias + (".cmd" if os.name == "nt" else "")), "--help")
+        # Exercise a warm background supervisor early on every platform.
+        # A foreground result cannot establish detached TLS/profile delivery.
+        probe("smoke_managed_runtime", bundle, "--claude-client", "--background-client")
         for test in ("smoke_proxy", "smoke_persistent"):
             probe(test, root)
         for test in ("smoke_api_contract", "smoke_transport", "smoke_model_state"):
@@ -115,7 +118,6 @@ def verify(bundle: Path, *, extended: bool):
             probe("probe_native_compact_progress", proxy)
             probe("probe_cache_diagnostics_route", "--translator", proxy)
             probe("probe_opaque_reasoning_stream", origin, proxy)
-            probe("smoke_managed_runtime", bundle, "--claude-client", "--background-client")
         print(json.dumps({"synthetic_only": True, "installed_reviewed_roles": True, "extended": extended}))
 
 

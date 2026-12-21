@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import subprocess
 import tempfile
@@ -124,7 +125,7 @@ def persistent_claude(root, value, base_runtime, base, *, background=False, tran
         "--settings", str(settings), "--model", MODEL, "--tools", "", "--permission-mode", "dontAsk", "--input-format", "stream-json",
         "--output-format", "stream-json", "--verbose", "-p"],
         cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, bufsize=1)
+        text=True, encoding="utf-8", errors="replace", bufsize=1)
     events = queue.Queue()
     seen, failures = [], set()
 
@@ -170,6 +171,59 @@ def persistent_claude(root, value, base_runtime, base, *, background=False, tran
         thread.join(timeout=2)
 
 
+def background_labels(text):
+    # Never copy logs, prompts, path names, or error strings into CI.
+    text = text.lower()
+    labels = {label for label, needles in {
+        "certificate": ("certificate", "cert_", "unable_to_verify", "unknown ca"),
+        "tls": ("ssl", "tls"), "auth": ("auth", "login", "logged in", "api key"),
+        "gateway": ("gateway", "base_url"), "trust": ("trust",), "settings": ("settings",),
+        "shell": ("git bash", "git-bash", "bash.exe", "powershell"),
+        "workspace": ("workspace",), "permission": ("permission", "access denied", "eperm"),
+        "connection": ("connection", "econn", "timed out", "unreachable"),
+        "missing_file": ("enoent", "not found", "no such file"),
+        "prompt": ("enter to confirm", "continue?", "waiting for", "confirm you"),
+        "model": ("invalid model", "model not", "model unavailable"),
+        "upstream": ("503", "500", "502"),
+        "marker": ("fixture",), "retry": ("retrying", "api error"),
+    }.items() if any(word in text for word in needles)}
+    if re.search(r"127\.0\.0\.1:1(?!\d)", text):
+        labels.add("refused_endpoint")
+    return labels
+
+
+def background_command(command, work, environment):
+    # Claude emits UTF-8 even on cp1252 hosts. Capture bytes so decoding
+    # diagnostics can never fail in a Windows subprocess reader thread.
+    result = subprocess.run(command, cwd=work, env=environment, stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=30)
+    if result.returncode:
+        classes = background_labels((result.stdout + result.stderr).decode("utf-8", errors="replace"))
+        raise RuntimeError(f"Isolated background command failed ({result.returncode}, {sorted(classes)})")
+    return result.stdout
+
+
+def reply_status(config, sid):
+    if not isinstance(sid, str) or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", sid, re.I):
+        return "missing_session"
+    matches = list((config / "projects").glob("*/" + sid + ".jsonl"))
+    if not matches:
+        return "missing_transcript"
+    if len(matches) != 1:
+        raise RuntimeError("Ambiguous synthetic background transcript")
+    for line in matches[0].read_bytes().splitlines(keepends=True):
+        try:
+            record = json.loads(line)
+        except (UnicodeError, ValueError):
+            if not line.endswith(b"\n"):
+                return "partial_record"
+            raise RuntimeError("Malformed synthetic background transcript") from None
+        if record.get("type") == "assistant" and any(
+                b.get("text") == "FIXTURE" for b in record.get("message", {}).get("content", []) if isinstance(b, dict)):
+            return "reply"
+    return "no_reply"
+
+
 def background_claude(claude, env, settings, work):
     # Officially CLAUDE_CONFIG_DIR creates a separate supervisor instance:
     # https://code.claude.com/docs/en/agent-view#where-state-is-stored
@@ -178,21 +232,14 @@ def background_claude(claude, env, settings, work):
     # Bootstrap trust only for this empty, disposable test workspace. This is a
     # version-pinned client fixture, never production launcher behavior.
     profile = config / ".claude.json"
-    data = json.loads(profile.read_text()) if profile.exists() else {}
+    data = json.loads(profile.read_bytes()) if profile.exists() else {}
     projects = data.setdefault("projects", {})
     for path in {str(work), str(work.resolve()), work.resolve().as_posix()}:
         projects.setdefault(path, {})["hasTrustDialogAccepted"] = True
     api_profile.write_private(profile, json.dumps(data))
 
     def run(arguments, environment):
-        result = subprocess.run([claude, *arguments], cwd=work, env=environment,
-                                capture_output=True, text=True, timeout=30)
-        if result.returncode:
-            detail = (result.stdout + result.stderr).replace(str(work.parent), "<fixture>")
-            for name in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"):
-                if environment.get(name): detail = detail.replace(environment[name], "<local-key>")
-            raise RuntimeError("Isolated background fixture command failed: " + detail[-600:])
-        return result.stdout
+        return background_command([claude, *arguments], work, environment)
 
     def rows():
         values = json.loads(run(["agents", "--json", "--all"], env))
@@ -216,29 +263,35 @@ def background_claude(claude, env, settings, work):
         # supervisor that was started with the deliberately wrong gateway.
         profile_env = {k: v for k, v in env.items() if not k.startswith("ANTHROPIC_") and k not in ("NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "CLAUDE_CODE_ATTRIBUTION_HEADER")}
         before = len(Upstream.requests)
-        run([*common, "--settings", str(settings), "Reply only with the synthetic fixture value."], profile_env)
+        marker = "background-profile-check"
+        run([*common, "--settings", str(settings), marker + " Reply only with the synthetic fixture value."], profile_env)
         deadline = time.monotonic() + 60
+        current = []
+        reached = False
+        transcript = "no_job"
         while time.monotonic() < deadline:
             current = [row for row in rows() if row["id"] != first_id and row["id"] not in baseline_ids]
-            if len(current) == 1 and len(Upstream.requests) > before and (current[0].get("state") == "done" or current[0].get("status") == "idle"):
-                sid = current[0].get("sessionId")
-                if isinstance(sid, str):
-                    for transcript in (config / "projects").glob("*/" + sid + ".jsonl"):
-                        for line in transcript.read_text(encoding="utf-8").splitlines():
-                            record = json.loads(line)
-                            if record.get("type") == "assistant" and any(b.get("text") == "FIXTURE" for b in record.get("message", {}).get("content", []) if isinstance(b, dict)):
-                                assert all("x-anthropic-billing-header:" not in json.dumps(body) for body in Upstream.requests[before:])
-                                return
-            if current and current[0].get("state") in ("failed", "stopped"):
-                raise RuntimeError("Background TLS/profile continuation failed")
+            if len(current) == 1:
+                row = current[0]
+                reached = any(marker in json.dumps(body.get("input")) for body in Upstream.requests[before:])
+                transcript = reply_status(config, row.get("sessionId"))
+                if row.get("state") in ("failed", "stopped"):
+                    break
+                if reached and transcript == "reply" and (row.get("state") == "done" or row.get("status") == "idle"):
+                    assert all("x-anthropic-billing-header:" not in json.dumps(body) for body in Upstream.requests[before:])
+                    return
             time.sleep(.25)
-        details = [{name: row.get(name) for name in ("state", "status", "waitingFor")} for row in current]
+        known = {"working", "blocked", "done", "failed", "stopped", "busy", "waiting", "idle"}
+        details = [[row.get(key) if row.get(key) in known else "unknown" for key in ("state", "status")]
+                   for row in current]
         labels = set()
         for row in current:
-            output = run(["logs", row["id"]], env).lower()
-            for label in ("certificate", "tls", "auth", "gateway", "login", "trust", "127.0.0.1:1", "503", "500", "fixture"):
-                if label in output: labels.add(label)
-        raise RuntimeError("Background fixture did not finish; states=" + repr(details) + "; classes=" + repr(sorted(labels)) + "; origin_delta=" + str(len(Upstream.requests)-before))
+            try:
+                labels.update(background_labels(run(["logs", row["id"]], env).decode("utf-8", errors="replace")))
+            except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                labels.add("logs_unavailable")
+        raise RuntimeError(f"Background fixture did not finish (states={details}, classes={sorted(labels)}, "
+                           f"profile_request={reached}, transcript={transcript}, origin_delta={len(Upstream.requests)-before})")
     finally:
         # Scoped exclusively to the temporary config, never the user's daemon.
         subprocess.run([claude, "daemon", "stop", "--any"], cwd=work, env=env,
@@ -259,7 +312,10 @@ def main():
     thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
     try:
         with FixtureDirectory(prefix="bridge-managed-probe-") as temporary:
-            root = Path(temporary); runtime_bundle.private_dir(root)
+            # Use the same canonical workspace for the client, supervisor and
+            # per-session settings, including Windows short-name temp paths.
+            root = Path(temporary).resolve(strict=True)
+            runtime_bundle.private_dir(root)
             base_runtime = root / "runtime"; runtime_bundle.private_dir(base_runtime)
             source = base_runtime / "session-fixture"; runtime_bundle.private_dir(source)
             for name, text in (("config.yaml", "synthetic"), ("key", "a" * 64), ("proxy.log", "")):
