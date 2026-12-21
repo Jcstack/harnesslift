@@ -12,9 +12,29 @@ running, use the following commands.
 
 ```text
 harnesslift diagnostics --summary --hours 1
+harnesslift account status
 harnesslift account reauth
 harnesslift account list
 ```
+
+`account status` reads only the existing loopback owner's registration and
+pending-transaction indicators. It makes no model request, browser login or
+service start. `login_rejected` indicates a specific local authorization
+failure. `quota_limited` and `unavailable` lead to different diagnostics.
+`locally_active` cannot establish upstream access. The JSON report omits
+filenames, account aliases, error strings and identity fields.
+
+On a legacy installation that lacks these commands, you can use a trusted
+checkout for just this operation while the existing service stays running.
+In a POSIX shell, set the installation root for the command only.
+
+```bash
+CLAUDE_CODEX_BRIDGE_HOME=/path/to/existing-install python3 -E -s -B launcher.py account status
+CLAUDE_CODEX_BRIDGE_HOME=/path/to/existing-install python3 -E -s -B launcher.py account reauth
+```
+
+Use the same command prefix for `account recover` if a checkpoint needs
+reconciliation. This does not install new source or enable reasoning modes.
 
 Complete the browser flow for the **same user and workspace**. The controller
 verifies a single active credential before and after the browser step. It

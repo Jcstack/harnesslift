@@ -79,8 +79,13 @@ def request(root: Path, *, timeout: float = 95) -> bool:
     while time.monotonic() < deadline:
         try:
             ack = _read(directory / "handoff-result.json")
-            if ack.get("nonce") == nonce:
-                return ack.get("result") == "acquired"
+            if ack.get("nonce") == nonce and not target.exists():
+                if ack.get("result") == "retained":
+                    return False
+                if (ack.get("result") == "acquired" and ack.get("controller") == loader.loaded_generation(root)
+                        and type(ack.get("pid")) is int and 1 < ack["pid"] < 2**31
+                        and runtime_bundle.valid_identity(ack.get("instance"))):
+                    return True
         except (OSError, RuntimeError, ValueError):
             pass
         time.sleep(.2)
@@ -184,7 +189,9 @@ def successor(root: Path, monitor_lock, watch_owned) -> int:
                     loader.ensure_current(root)
                     if _read(target) != proposal:
                         return 1
-                    _record(directory / "handoff-result.json", {"nonce": proposal["nonce"], "result": "acquired"})
+                    _record(directory / "handoff-result.json", {
+                        "nonce": proposal["nonce"], "result": "acquired",
+                        "pid": os.getpid(), **identity(root)})
                     target.unlink()
                 return watch_owned(root, directory, threading.Event().wait)
         time.sleep(.1)

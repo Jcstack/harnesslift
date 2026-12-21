@@ -45,7 +45,11 @@ peers. The owned handoff still has to acquire the original monitor lock.
 The same run passed the standalone Windows gateway job but reached its
 three-minute package timeout while starting PowerShell for another fixture
 ACL in the isolated build. The fixture now uses bounded calls to the system
-`icacls.exe` and preserves the normal runtime ACL check. Neither observation
+`icacls.exe` and preserves the normal runtime ACL check. A [follow-up run](https://github.com/Jcstack/harnesslift/actions/runs/50787433979)
+showed that removing inherited rules alone left an extra explicit grant
+on the test directory. The fixture resets the empty directory before
+granting the current user and removing inheritance, matching the installer.
+The runtime still rejects permissions granted to another identity. Neither observation
 identifies the cause of the older, isolated handoff 502.
 
 ## Earlier operator evidence

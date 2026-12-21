@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import controller_store as store
 import install
+import process_identity
 import quota_transition
 import runtime_bundle
 
@@ -96,7 +97,7 @@ class CooperativeWatcher(unittest.TestCase):
                 self.wait_for(self.runtime / "probe-ledger.json")
                 self.assertEqual(old.stdout.readline(), "checking\n")
                 ledger = (self.runtime / "probe-ledger.json").read_bytes()
-                self.install(changed=True)
+                target = self.install(changed=True)
                 with self.launch("launcher.py", "quota", "handoff") as caller:
                     try:
                         self.wait_for(self.runtime / "handoff.json", caller)
@@ -107,6 +108,18 @@ class CooperativeWatcher(unittest.TestCase):
                         out, error = caller.communicate(timeout=30)
                         self.assertEqual(caller.returncode, 0, error)
                         self.assertEqual(json.loads(out), {"handoff": "lock_acquired"})
+                        receipt = json.loads((self.runtime / "handoff-result.json").read_bytes())
+                        self.assertEqual(receipt["controller"], target)
+                        self.assertNotEqual(receipt["pid"], old.pid)
+                        self.assertFalse((self.runtime / "handoff.json").exists())
+                        # Acquisition is distinct from process exit. This fixture
+                        # has no service, so the new owner exits by itself. Wait
+                        # for it to close its lock files before removing the root.
+                        deadline = time.monotonic() + 15
+                        while process_identity.matches(receipt["pid"], receipt["instance"]):
+                            if time.monotonic() >= deadline:
+                                self.fail("Synthetic successor stayed alive without an origin")
+                            time.sleep(.05)
                         self.assertEqual(ledger, (self.runtime / "probe-ledger.json").read_bytes())
                     finally:
                         if caller.poll() is None:

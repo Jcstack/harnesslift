@@ -799,6 +799,36 @@ def switch_account(root: Path, alias: str) -> None:
         print(f"Account '{alias}' selected for subsequent requests. Existing streams and Claude sessions were not restarted.")
 
 
+def account_status(root: Path) -> dict:
+    """Read local registration state only. Never emit account or error details."""
+    rows = Management(root).files()
+    enabled = [row for row in rows if row.get("disabled") is not True]
+    report = {"source": "local_management", "inference_checked": False,
+              "selected_count": len(enabled), "status": "unknown"}
+    directory = root / "accounts"
+    if ((directory / "switch.pending").exists() or account_hold_path(root).exists()
+            or any(directory.glob("refresh-*.pending"))):
+        return {**report, "status": "recovery_pending", "next_action": "harnesslift account recover"}
+    if len(enabled) != 1:
+        return {**report, "status": "no_selection" if not enabled else "ambiguous_selection"}
+    row = enabled[0]
+    # Match the proxy's status vocabulary, never a free text substring or
+    # an HTTP status alone. Do not infer a revoked grant from a quota error.
+    detail = row.get("status_message")
+    rejected = isinstance(detail, str) and detail.strip().casefold() in {
+        "unauthorized", "token_invalidated", "refresh_token_reused", "invalid_grant"}
+    if rejected and (row.get("unavailable") is True or row.get("status") == "error"):
+        return {**report, "status": "login_rejected", "next_action": "harnesslift account reauth"}
+    quota = row.get("quota")
+    if isinstance(quota, dict) and quota.get("exceeded") is True:
+        return {**report, "status": "quota_limited", "next_action": "harnesslift quota status"}
+    if row.get("unavailable") is True or row.get("status") == "error":
+        return {**report, "status": "unavailable", "next_action": "harnesslift diagnostics --summary"}
+    if row.get("status") == "active" and row.get("unavailable") is False:
+        return {**report, "status": "locally_active"}
+    return report
+
+
 def selected_owner(root: Path, management: Management) -> dict:
     """Require the same single enabled owner on disk and in local management."""
     installed = local_accounts(root)
@@ -932,6 +962,7 @@ def main(arguments: list[str], *, root: Path) -> int:
     login = commands.add_parser("login", help="Authorize another account without changing running sessions")
     login.add_argument("alias")
     commands.add_parser("reauth", help="Reauthorize the selected person and workspace without switching accounts")
+    commands.add_parser("status", help="Read local login and quota state without inference or credential disclosure")
     commands.add_parser("list", help="Show private account aliases without email or credentials")
     commands.add_parser("recover", help="Restore account selection after an interrupted switch")
     for action in ("check", "use"):
@@ -941,6 +972,8 @@ def main(arguments: list[str], *, root: Path) -> int:
         oauth_login(root, options.alias)
     elif options.command == "reauth":
         reauthorize(root)
+    elif options.command == "status":
+        print(json.dumps(account_status(root), sort_keys=True))
     elif options.command == "check":
         with switch_lock(root):
             check_account(root, options.alias)

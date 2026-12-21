@@ -41,6 +41,10 @@ func fixture(t *testing.T) (*gateway, string, func(string, *httptest.Server, str
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		for _, args := range [][]string{
+			// A temporary directory can start with explicit entries for
+			// other principals. Reset this empty fixture before granting the
+			// owner, matching windows_acl.lock's three-step procedure.
+			{root, "/reset"},
 			{root, "/grant:r", "*" + current.Uid + ":(OI)(CI)F"},
 			{root, "/inheritance:r"},
 		} {

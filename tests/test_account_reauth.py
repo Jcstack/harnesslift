@@ -53,6 +53,33 @@ class BridgeLoginTests(unittest.TestCase):
         self.assertNotIn("synthetic", output.getvalue())
         self.assertFalse(list((self.root / "accounts").glob("*.pending")))
 
+    def test_local_status_is_read_only_specific_and_redacted(self):
+        for extra, expected in (
+            ({"status": "active", "unavailable": False}, "locally_active"),
+            ({"status": "error", "status_message": "unauthorized"}, "login_rejected"),
+            ({"unavailable": True, "status_message": "token_invalidated"}, "login_rejected"),
+            ({"status": "error", "status_message": "503 unauthorized: PRIVATE"}, "unavailable"),
+            ({"status": "error", "quota": {"exceeded": True}, "status_message": "quota"}, "quota_limited"),
+            ({"disabled": True}, "no_selection"), ({}, "unknown"),
+        ):
+            row = {"name": "PRIVATE", "disabled": False, "email": "PRIVATE", **extra}
+            with self.subTest(expected=expected), patch.object(self.manager, "files", return_value=[row]), \
+                    patch.object(accounts, "local_accounts", side_effect=AssertionError), \
+                    patch.object(accounts, "oauth_grant", side_effect=AssertionError), \
+                    redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(accounts.main(["status"], root=self.root), 0)
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["status"], expected)
+                self.assertFalse(report["inference_checked"])
+                self.assertNotIn("PRIVATE", output.getvalue())
+        with patch.object(self.manager, "files", return_value=[{}, {}]):
+            self.assertEqual(accounts.account_status(self.root)["status"], "ambiguous_selection")
+        self.assertFalse((self.root / "accounts").exists())
+        (self.root / "accounts").mkdir(mode=0o700)
+        (self.root / "accounts" / "refresh-fixture.pending").touch()
+        self.assertEqual(accounts.account_status(self.root)["status"], "recovery_pending")
+        self.assertEqual(self.calls, [])
+
     def test_rejects_other_person_or_workspace(self):
         for workspace, person in (("team", "person-b"), ("other", "person-a"), ("team", None)):
             fresh = accounts.token_record(tokens(workspace, person))

@@ -113,6 +113,7 @@ harnesslift models                  Inspect eligible catalog metadata
 harnesslift usage                   Read subscription usage when available
 harnesslift bridge status           Inspect the private local service
 harnesslift account list            List staged local accounts
+harnesslift account status          Inspect the active grant without inference
 harnesslift account reauth          Renew the selected bridge login in your browser
 harnesslift diagnostics --summary   Show aggregate failure categories by layer
 harnesslift --resume SESSION_ID     Resume using current route settings
