@@ -700,6 +700,11 @@ def bridge_status(route: str = "subscription") -> int:
             if managed:
                 snapshot = rolling_runtime.endpoint_status(ROOT, managed)
                 print(f"Managed TLS endpoint: https://127.0.0.1:{managed['port']}; active requests {sum(snapshot.get('active', {}).values())}")
+                failures = rolling_runtime.transport_failures(snapshot)
+                if failures:
+                    print("Failures by hop since ingress startup (one request can affect both hops)")
+                    for name, count in failures.items():
+                        print(f"  {name} {count}")
         return 0
 
 

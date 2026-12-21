@@ -83,7 +83,8 @@ def source_lock() -> dict:
     if saved.exists() or "_harnesslift_controller" in sys.modules:
         return json.loads(controller_bytes(SOURCE, saved.name))
     files = [SOURCE / "upstream" / "patches" / name for name in PATCHES]
-    files += [SOURCE / "gateway" / name for name in ("go.mod", "main.go", "tls.go", "admission.go", "process_identity.go",
+    files += [SOURCE / "gateway" / name for name in ("go.mod", "main.go", "tls.go", "admission.go",
+              "transport.go", "listener_posix.go", "listener_windows.go", "process_identity.go",
               "process_identity_darwin.go", "process_identity_darwin_nocgo.go", "process_identity_linux.go",
               "process_identity_windows.go", "process_identity_other.go")]
     return {"upstream": UPSTREAM, "files": {str(path.relative_to(SOURCE)).replace(os.sep, "/"): file_hash(path) for path in files}}

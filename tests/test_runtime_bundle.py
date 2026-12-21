@@ -21,6 +21,35 @@ import windows_acl
 
 
 class BundleTests(unittest.TestCase):
+    def test_transport_counts_exclude_untrusted_fields(self):
+        for raw in (None, [], "private", 1, False, {}):
+            self.assertEqual(rolling_runtime.transport_failures({"transport_failures": raw}), {})
+        self.assertEqual(rolling_runtime.transport_failures({}), {})
+        valid = {"translator.dial": 2, "origin.owner_query": 1, "origin.received_502": 3,
+                 "translator.owner_mismatch": 7, "origin.identity": 1}
+        other = {"translator.round_trip": True, "translator.timeout": -1, "origin.dial": "private",
+                 "origin.canceled": 1 << 64, "origin.private": 15, "private.dial": 1, "origin.eof": 0}
+        observed = rolling_runtime.transport_failures({"transport_failures": {**valid, **other}})
+        self.assertEqual(observed, valid)
+
+    def test_bridge_status_reports_both_hops_without_raw_details(self):
+        with patch.object(launcher, "service_lock", return_value=nullcontext(Path("."))), \
+                patch.object(launcher, "read_state", return_value={"port": 11001, "pid": 12}), \
+                patch.object(launcher, "state_is_live", return_value=True), \
+                patch.object(rolling_runtime, "state", return_value={"port": 11002}), \
+                patch.object(rolling_runtime, "endpoint_status") as status:
+            for extra in ({}, {"transport_failures": {"origin.identity": 1, "translator.received_502": 2,
+                                                      "private": 1, "origin.dial": "sensitive"}}):
+                status.return_value = {"active": {"one": 2}, **extra}
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(launcher.bridge_status(), 0)
+                text = output.getvalue()
+                self.assertIn("active requests 2", text)
+                self.assertNotIn("sensitive", text)
+                self.assertNotIn("private", text)
+                self.assertEqual("origin.identity 1" in text, bool(extra))
+                self.assertEqual("translator.received_502 2" in text, bool(extra))
+
     def test_recovery_readiness_requires_both_authenticated_catalogs(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

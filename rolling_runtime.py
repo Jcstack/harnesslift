@@ -112,6 +112,18 @@ def endpoint_status(root: Path, value: dict) -> dict:
     return get_json(runtime, value["port"], "/bridge/status", private_key(runtime / "front-key"))
 
 
+def transport_failures(snapshot: dict) -> dict[str, int]:
+    """Expose only bounded, per-hop counters. Older listeners have none."""
+    observed = snapshot.get("transport_failures")
+    if not isinstance(observed, dict):
+        return {}
+    stages = ("dial", "owner_query", "owner_mismatch", "identity", "canceled",
+              "timeout", "eof", "round_trip", "received_502")
+    allowed = (f"{hop}.{stage}" for hop in ("translator", "origin") for stage in stages)
+    return {key: observed[key] for key in allowed
+            if type(observed.get(key)) is int and 0 < observed[key] < 1 << 64}
+
+
 def get_json(runtime: Path, port: int, path: str, key: str) -> dict:
     context = ssl.create_default_context(cafile=str(runtime / "ca.pem"))
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),

@@ -94,12 +94,47 @@ every Windows denial or cover interactive policy for a real account.
 The [Windows extended run](https://github.com/Jcstack/harnesslift/actions/runs/50798689415/job/156766963079)
 at `98f92e3` passed the installed launch controls but timed out waiting for
 a synthetic background reply. Reading the diagnostic log then failed on a
-UTF-8 closing quote under Windows cp1252. The [fixture](tests/smoke_managed_runtime.py)
+byte that Windows cp1252 could not decode. The [fixture](tests/smoke_managed_runtime.py)
 now captures bytes, decodes diagnostics explicitly and reports only known
 categories. Both the foreground client and its isolated supervisor use the
 canonical temporary path. The main installation check requires the specific
 background request at the fake origin and the corresponding assistant reply
 in the correct session. A decoding fix alone cannot explain that timeout.
+
+The [next Windows run](https://github.com/Jcstack/harnesslift/actions/runs/50802686844/job/156780560770)
+passed that background check. A separate invocation then received HTTP 502
+while checking cache keys **after** the old process had drained. The earlier
+handoff request and initial background check both completed. The
+[parallel core run](https://github.com/Jcstack/harnesslift/actions/runs/50802640677/job/156780398057)
+passed on the same revision. These observations do not identify the failing
+hop or establish a common cause with the November incident.
+
+## Local transport failures
+
+`harnesslift bridge status` shows nonzero counts from the authenticated
+ingress, accumulated in memory since its last start. Compare values before
+and after a known failure. The `translator` hop goes from the ingress to
+the Messages translator. The `origin` hop goes to the local authenticated
+provider proxy. One request can affect both hops, so do not add their counts.
+Older ingresses lack this data. No raw errors or request IDs are recorded.
+
+| Counter suffix | Local observation |
+| --- | --- |
+| `dial` | The connection to the local listener could not be opened. |
+| `owner_query`, `owner_mismatch` | The listener could not be checked or did not have the required owner. No key was sent on that connection. |
+| `identity` | The origin process could not be verified against its private identity record. |
+| `canceled`, `timeout`, `eof`, `round_trip` | The proxy failed before successfully forwarding the response. Cancellation can be intentional. |
+| `received_502` | The local peer itself returned an HTTP 502. This does not identify a remote provider. |
+
+After headers have been written a stream can still break without any new
+counter. Use [stream diagnostics](STREAMING.md) for partial delivery. These
+counters never cause a retry. The Windows ingress now queries the local OS
+listener table directly, avoiding a command launch on each connection. This
+removes one dependency without proving it caused either observed failure.
+The [managed fixture](tests/smoke_managed_runtime.py) checks 32 requests
+after each Windows drain and verifies one origin request per input. An
+unexpected failure reports only the stage changes, listener matches, timing,
+sequence position and number of origin requests. The fixture still fails.
 
 ## Earlier operator evidence
 

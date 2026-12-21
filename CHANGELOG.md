@@ -19,6 +19,9 @@ HarnessLift versions describe this wrapper and documentation, independently of t
 - Rebuild launch settings once if a cold origin adds models before
   publication. Recheck the service, registered owner and chosen model.
   Keep all model requests outside the preparation retry.
+- Verify Windows ingress listeners with the native TCP table, report
+  [per-hop failures](OPERATIONS.md#local-transport-failures) and check
+  background replies and cache keys after replacing a translator.
 - Validate a bounded strict-tool subset, preserve deferred tool identity and
   retry advice, and block unsafe calls. Partial tool effects are never a
   reason to start an autonomous bridge retry.

@@ -51,8 +51,12 @@ new generation manifest to a private temporary file, then atomically replace
 alive until its active count is zero. Do not reuse a generation ID for changed
 configuration. Invalid manifests fail closed for new requests; restoring a
 valid manifest provides rollback. Backend ownership is checked **after the TCP
-connection is established and before sending the backend key** (`lsof` on
-POSIX, `netstat` on Windows).
+connection is established and before sending the backend key**. POSIX uses
+`lsof`. Windows reads the IPv4 listener table via
+[GetExtendedTcpTable](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getextendedtcptable).
+The check requires a loopback listener at the selected port owned by the
+expected PID. An ambiguous wildcard listener on Windows fails the check.
+No snapshot is reused across connections.
 
 The gateway binds only 127.0.0.1, requires a local key, forwards only GET/POST
 under `/v1/`, and never forwards management endpoints. Request bodies are bounded
@@ -60,6 +64,10 @@ at 64 MiB. It replaces inbound credentials with the backend's private key and
 preserves session/agent headers for cache identity. Streams flush immediately;
 client cancellation propagates upstream. Raw requests and upstream errors are
 not logged. `/bridge/status` is metadata-only and requires authentication.
+Its `transport_failures` object contains fixed counters for the two local
+hops. These reset when the ingress exits. A received 502 and a local
+forwarding failure have separate counters. See
+[diagnostic interpretation](../OPERATIONS.md#local-transport-failures).
 
 Tests verify an old stream completing on backend A while a new request reaches
 B, cancellation, key replacement, session-header preservation, unauthorized

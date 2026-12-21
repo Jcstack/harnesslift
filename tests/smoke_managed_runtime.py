@@ -298,12 +298,61 @@ def background_claude(claude, env, settings, work):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
 
 
+def cache_after_drain(root, value, base, request, key, ca, rounds):
+    """Check exactly one synthetic effect per request after the old process exits."""
+    sessions = tuple(f"00000000-0000-4000-8000-{n:012d}" for n in (1, 1, 2, 1))
+    backend = value["generations"][value["current"]]
+    start = time.monotonic()
+    initial = len(Upstream.requests)
+    before = rolling_runtime.transport_failures(rolling_runtime.endpoint_status(root, value))
+    observed = {}
+    expected = None
+    for index, session in enumerate(sessions * rounds):
+        payload = {**request, "metadata": {"user_id": json.dumps({"session_id": session})}}
+        sent = time.monotonic()
+        try:
+            content, _ = stream(value["port"], key, payload, ca_file=ca)
+            assert "FIXTURE" == "".join(b.get("text", "") for b in content)
+            assert len(Upstream.requests) == initial + index + 1, "Synthetic request missing or duplicated"
+            body = Upstream.requests[-1]
+            cache_key = body.get("prompt_cache_key")
+            assert isinstance(cache_key, str) and cache_key
+            previous = observed.setdefault(session, cache_key)
+            assert previous == cache_key
+            assert len(set(observed.values())) == len(observed)
+            fields = [body.get(field) for field in ("model", "instructions", "input", "tools")]
+            if expected is None:
+                expected = fields
+            assert fields == expected, "Cache probe changed non-session fields"
+        except Exception:
+            evidence = {"synthetic_only": True, "cache_after_drain_failed": True, "request_index": index,
+                        "elapsed_seconds": round(time.monotonic() - sent, 3),
+                        "seconds_since_drain": round(time.monotonic() - start, 3),
+                        "origin_delta": len(Upstream.requests) - initial}
+            try:
+                for name, row in (("ingress", value), ("translator", backend), ("origin", base)):
+                    evidence[name + "_listener_matches"] = launcher.listener_pids(row["port"]) == {row["pid"]}
+                after = rolling_runtime.transport_failures(rolling_runtime.endpoint_status(root, value))
+                evidence["transport_delta"] = {k: n - before.get(k, 0) for k, n in after.items()
+                                               if n > before.get(k, 0)}
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                evidence["status_unavailable"] = True
+            print(json.dumps(evidence), flush=True)
+            raise
+    assert before == rolling_runtime.transport_failures(rolling_runtime.endpoint_status(root, value))
+    return len(Upstream.requests) - initial
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path); parser.add_argument("--claude-client", action="store_true")
     parser.add_argument("--background-client", action="store_true")
+    parser.add_argument("--cache-rounds", type=int, default=8 if os.name == "nt" else 1,
+                        help="Groups of four independent synthetic requests following a drain")
     parser.add_argument("--previous-proxy", type=Path, help="Use a synthetic-source-lock old binary for the first generation")
     args = parser.parse_args()
+    if not 1 <= args.cache_rounds <= 64:
+        parser.error("Use between 1 and 64 cache rounds")
     if args.previous_proxy and (not args.claude_client or args.background_client or
                                 os.environ.get("CLAUDE_CODEX_STREAM_DIAGNOSTICS") != "1"):
         parser.error("The old-to-observed handoff requires the isolated Claude client and observer flag")
@@ -440,19 +489,7 @@ def main():
                     assert launcher.listener_pids(base["port"]) == {base["pid"]}
                     # Verify session cache-key separation across the actual
                     # managed TLS/translator hop, using only a fake origin.
-                    scoped = []
-                    for session in ("00000000-0000-4000-8000-000000000001",
-                                    "00000000-0000-4000-8000-000000000001",
-                                    "00000000-0000-4000-8000-000000000002",
-                                    "00000000-0000-4000-8000-000000000001"):
-                        payload = {**request, "metadata": {"user_id": json.dumps({"session_id": session})}}
-                        stream(value["port"], key, payload, ca_file=ca)
-                        scoped.append(Upstream.requests[-1])
-                    keys = [row.get("prompt_cache_key") for row in scoped]
-                    assert isinstance(keys[0], str) and keys[0] and isinstance(keys[2], str) and keys[2]
-                    assert keys[0] == keys[1] == keys[3] != keys[2]
-                    assert all(scoped[0].get(field) == row.get(field) for row in scoped[1:]
-                               for field in ("model", "instructions", "input", "tools"))
+                    cache_requests = cache_after_drain(root, updated, base, request, key, ca, args.cache_rounds)
                     for config in runtime.glob("g-*/config.yaml"):
                         assert "a" * 64 not in config.read_text(), "Legacy key reached translator config"
                     # A wrong legacy PID must fail before exposing its key.
@@ -464,6 +501,8 @@ def main():
                     except RuntimeError: pass
                     else: raise AssertionError("Wrong legacy owner was accepted")
                     assert len(Upstream.requests) == count
+                    failures = rolling_runtime.transport_failures(rolling_runtime.endpoint_status(root, updated))
+                    assert failures.get("origin.owner_mismatch") == 1, "Missing isolated owner failure"
                     rolling_runtime.write(runtime / "origin.json", origin)
                     stream(value["port"], key, request, ca_file=ca)
                     # A reused PID/port with a different birth/executable stamp
@@ -477,6 +516,8 @@ def main():
                         except RuntimeError: pass
                         else: raise AssertionError("Changed origin process identity was accepted")
                         assert len(Upstream.requests) == count
+                        failures = rolling_runtime.transport_failures(rolling_runtime.endpoint_status(root, updated))
+                        assert failures.get("origin.identity") == 1, "Missing isolated identity failure"
                     finally:
                         rolling_runtime.write(owner_path, owner)
                     stream(value["port"], key, request, ca_file=ca)
@@ -496,6 +537,7 @@ def main():
                     assert "FIXTURE" == "".join(block.get("text", "") for block in content)
                     if args.claude_client and not args.previous_proxy: persistent_claude(root, updated, base_runtime, base, background=args.background_client)
                     print(json.dumps({"mock_only": True, "stable_tls_endpoint": "pass",
+                        "cache_requests_after_drain": cache_requests, "verified_failure_stages": True,
                         "old_stream_drained": "pass", "active_stop_refused": "pass", "legacy_service_preserved": "pass",
                         "same_session_key_stable_different_sessions_distinct": "pass",
                         "legacy_key_not_given_to_translator": "pass", "origin_pid_checked_before_credentials": "pass",

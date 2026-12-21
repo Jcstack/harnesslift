@@ -204,7 +204,7 @@ describes the changed virtual-environment behavior in 3.14. The POSIX wrapper
 was atomically installed on the active Mac with a private rollback copy and
 read-only CLI checks. Existing processes were not restarted.
 
-The Windows source resolves the `whoami`, `icacls`, and `netstat` executables
+The Windows Python controller resolves the `whoami`, `icacls`, and `netstat` executables
 under the directory returned by [GetSystemDirectoryW](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemdirectoryw),
 instead of passing bare command names to `CreateProcess`. This narrows exposure
 to executable search from a workspace or PATH; it is not an audit of other
@@ -215,6 +215,14 @@ three disposable executables in the working directory were selected by the
 bare-name controls, while the system-path implementation completed synthetic
 identity, private ACL, and local-listener checks. Real Windows account and
 login environments still need separate verification.
+
+The Windows Go ingress uses the system directory's `iphlpapi.dll` to read
+[IPv4 listener ownership](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getextendedtcptable)
+after connecting and before sending a private key. It checks the current
+port and PID, rejects missing or conflicting owners and discards the table.
+The [status counters](OPERATIONS.md#local-transport-failures) expose only a
+fixed set of stage names and totals. Origin birth and executable checks
+remain separate requirements.
 
 New frozen native-capability bundles include the shared helper module. Older
 bundles remain eligible when their integrity-checked launcher has no direct

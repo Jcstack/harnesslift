@@ -57,6 +57,7 @@ type gateway struct {
 	catalogGuard    bool
 	checkOwner      func(context.Context, int, int) error
 	requireIdentity bool
+	failures        *failureCounts
 }
 
 func privateFile(root, path string, limit int64) ([]byte, error) {
@@ -131,38 +132,6 @@ func checkPrivateRoot(root string) error {
 	return nil
 }
 
-func listenerOwner(ctx context.Context, port, pid int) error {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	owners := map[int]bool{}
-	if runtime.GOOS == "windows" {
-		data, err := exec.CommandContext(ctx, "netstat", "-ano", "-p", "tcp").Output()
-		if err != nil {
-			return errors.New("cannot verify backend owner")
-		}
-		for _, line := range strings.Split(string(data), "\n") {
-			f := strings.Fields(line)
-			if len(f) >= 5 && f[0] == "TCP" && f[1] == fmt.Sprintf("127.0.0.1:%d", port) && f[2] == "0.0.0.0:0" {
-				n, _ := strconv.Atoi(f[len(f)-1])
-				owners[n] = true
-			}
-		}
-	} else {
-		data, err := exec.CommandContext(ctx, "lsof", "-nP", fmt.Sprintf("-tiTCP:%d", port), "-sTCP:LISTEN").Output()
-		if err != nil {
-			return errors.New("cannot verify backend owner")
-		}
-		for _, field := range strings.Fields(string(data)) {
-			n, _ := strconv.Atoi(field)
-			owners[n] = true
-		}
-	}
-	if len(owners) != 1 || !owners[pid] {
-		return errors.New("backend owner changed")
-	}
-	return nil
-}
-
 func newGateway(root, manifest, keyFile string) (*gateway, error) {
 	root, err := filepath.Abs(root)
 	if err != nil {
@@ -179,7 +148,8 @@ func newGateway(root, manifest, keyFile string) (*gateway, error) {
 	if len(key) < 32 {
 		return nil, errors.New("local key must contain at least 32 characters")
 	}
-	return &gateway{root: root, manifest: manifest, key: key, backends: map[string]*backend{}, checkOwner: listenerOwner}, nil
+	return &gateway{root: root, manifest: manifest, key: key, backends: map[string]*backend{},
+		checkOwner: listenerOwner, failures: &failureCounts{}}, nil
 }
 
 func (g *gateway) acquire() (*backend, error) {
@@ -213,16 +183,19 @@ func (g *gateway) acquire() (*backend, error) {
 			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 				conn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, address)
 				if err != nil {
-					return nil, err
+					return nil, errLocalDial
 				}
 				if err = g.checkOwner(ctx, cfg.Port, cfg.PID); err != nil {
 					conn.Close()
-					return nil, err
+					if errors.Is(err, errOwnerMismatch) {
+						return nil, errOwnerMismatch
+					}
+					return nil, errOwnerQuery
 				}
 				if g.requireIdentity {
 					if err = g.checkOriginIdentity(cfg); err != nil {
 						conn.Close()
-						return nil, err
+						return nil, errIdentityCheck
 					}
 				}
 				return conn, nil
@@ -240,7 +213,16 @@ func (g *gateway) acquire() (*backend, error) {
 				}
 				p.Out.Header.Set("Authorization", "Bearer "+backendKey)
 			},
-			ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) { gatewayError(w, 502) }}
+			ModifyResponse: func(res *http.Response) error {
+				if res.StatusCode == http.StatusBadGateway {
+					g.failures.record(g.requireIdentity, "received_502")
+				}
+				return nil
+			},
+			ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+				g.failures.record(g.requireIdentity, transportStage(err))
+				gatewayError(w, http.StatusBadGateway)
+			}}
 		b = &backend{config: cfg, proxy: proxy}
 		if g.catalogGuard {
 			b.catalog, err = loadCatalog(g.root, cfg.Generation)
@@ -301,7 +283,8 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"current": g.current, "active": active,
-			"account_hold": g.paused(), "origin_active": g.originActive, "catalog_guard": g.catalogGuard})
+			"transport_failures": g.failures.snapshot(),
+			"account_hold":       g.paused(), "origin_active": g.originActive, "catalog_guard": g.catalogGuard})
 		return
 	}
 	if !validAPIPath(r.URL.Path) || (r.Method != "GET" && r.Method != "POST") {
@@ -433,6 +416,7 @@ func main() {
 			log.Fatal(err)
 		}
 		originGateway.requireIdentity = true
+		originGateway.failures = g.failures
 		g.catalogGuard = true
 		origin = originGateway
 	}
