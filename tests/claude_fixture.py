@@ -17,6 +17,9 @@ def isolated_environment(root: Path) -> dict[str, str]:
     environment = {name: os.environ[name] for name in allowed if name in os.environ}
     environment["HOME"] = str(fixture_home)
     if os.name == "nt":
+        for key in ("PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"):
+            if key in os.environ:
+                environment[key] = os.environ[key]
         roaming = fixture_home / "AppData" / "Roaming"
         local = fixture_home / "AppData" / "Local"
         roaming.mkdir(parents=True, exist_ok=True)

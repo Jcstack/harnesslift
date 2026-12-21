@@ -85,6 +85,11 @@ Do not weaken tool permissions just to enable Ultra.
   launch or a new user task after a final answer gets a fresh budget.
   The [admission tests](gateway/admission_test.go)
   cover account changes, request classes, tools, effort and modality.
+- With a trusted test client in `CLAUDE_CODEX_TEST_BIN`, run
+  `python tests/probe_installed_modes.py runtime-bundle` for a [full command
+  check](tests/probe_installed_modes.py). It creates a temporary installation,
+  generates the settings through the installed helper and checks five launches
+  and four rejected combinations with an owned, synthetic account registry.
 - A catalog row proves local registration only. If the bridge reports a rejected
   Codex login, use the [same-account recovery procedure](ACCOUNTS.md#renew-the-current-login).
   Claude's own login screen manages a different credential.

@@ -50,9 +50,20 @@ def write_file(path: Path, content: bytes, mode: int) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def host_machine() -> str:
+    """Account for an isolated Windows process without PROCESSOR_* variables."""
+    machine = platform.machine().lower()
+    if not machine and platform.system() == "Windows":
+        # CPython 3.11 obtains platform.machine() from the environment. Its
+        # build tag is independent of shell metadata. Keep unknown tags invalid.
+        import sysconfig
+        machine = {"win-amd64": "amd64", "win-arm64": "arm64"}.get(sysconfig.get_platform().lower(), "")
+    return machine
+
+
 def target() -> str:
     system = platform.system().lower()
-    machine = platform.machine().lower()
+    machine = host_machine()
     arch = {"amd64": "x86_64", "aarch64": "arm64"}.get(machine, machine)
     if system not in ("darwin", "linux", "windows") or arch not in ("arm64", "x86_64"):
         raise RuntimeError("Unsupported runtime platform")

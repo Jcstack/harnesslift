@@ -8,6 +8,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PlanCoverageTests(unittest.TestCase):
+    def test_external_actions_are_immutable_and_distinguish_legacy_builds(self):
+        workflows = list((ROOT / ".github" / "workflows").glob("*.yml"))
+        self.assertTrue(workflows)
+        for path in workflows:
+            data = path.read_text(encoding="utf-8")
+            with self.subTest(workflow=path.name):
+                for action in re.findall(r"^\s*(?:- )?uses:\s+(\S+)", data, re.M):
+                    if action.startswith("./"):
+                        self.assertTrue((ROOT / action).is_file())
+                    else:
+                        self.assertRegex(action, r"^[\w./-]+@[0-9a-f]{40}$")
+                self.assertNotIn("persist-credentials: true", data)
+                self.assertNotIn("allow-unsafe-pr-checkout: true", data)
+                if "9717e325ba6ab2c7483ea93ccb5f2047eb2e7dd5" in data:
+                    self.assertTrue(data.startswith("name: legacy-v8.0.46-"))
+                    if "python runtime_bundle.py" in data:
+                        self.assertIn("ref: 066e92bf5f7f664ea5b600d837ee609a3c9b24fb", data)
+
     def test_open_baseline_has_unique_ids_evidence_and_consistent_completion(self):
         ids = [f"P{priority}.{i:02d}" for priority, count in enumerate((18, 10, 18, 6, 5, 12))
                for i in range(1, count + 1)]

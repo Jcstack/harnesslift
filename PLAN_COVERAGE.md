@@ -28,7 +28,9 @@ python build_runtime.py --output runtime-bundle --check
 For the [installed suite](tests/reviewed_install.py), set
 `CLAUDE_CODEX_TEST_BIN` to the locked executable reported by
 [the client selector](tests/claude_fixture.py), then run
-`python tests/reviewed_install.py runtime-bundle --extended`.
+`python tests/reviewed_install.py runtime-bundle --extended`. This includes
+the [installed command checks](tests/probe_installed_modes.py) against a
+loopback account registry with synthetic credentials.
 The push workflow runs the core installation checks on Linux, Windows and
 macOS. Manual dispatch adds extended variants. Use
 `python build_runtime.py --output full-check --all-executors` for unrelated

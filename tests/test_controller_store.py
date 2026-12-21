@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import tempfile
 import unittest
@@ -17,6 +18,21 @@ import runtime_bundle
 
 
 class ControllerStore(unittest.TestCase):
+    def test_isolated_windows_target_without_shell_architecture(self):
+        with patch.object(runtime_bundle.platform, "system", return_value="Windows"), \
+                patch.object(runtime_bundle.platform, "machine", return_value=""):
+            for source, target in (("win-amd64", "windows-x86_64"), ("win-arm64", "windows-arm64")):
+                with patch.object(sysconfig, "get_platform", return_value=source):
+                    self.assertEqual(runtime_bundle.target(), target)
+            for unknown in ("win32", "win-arm32", "linux-x86_64", "unknown"):
+                with patch.object(sysconfig, "get_platform", return_value=unknown), \
+                        self.assertRaisesRegex(RuntimeError, "Unsupported runtime platform"):
+                    runtime_bundle.target()
+        with patch.object(runtime_bundle.platform, "system", return_value="Windows"), \
+                patch.object(runtime_bundle.platform, "machine", return_value="ARM64"), \
+                patch.object(sysconfig, "get_platform", return_value="win-amd64"):
+            self.assertEqual(runtime_bundle.target(), "windows-arm64")
+
     def setUp(self):
         fixture = tempfile.TemporaryDirectory()
         self.addCleanup(fixture.cleanup)

@@ -52,6 +52,12 @@ granting the current user and removing inheritance, matching the installer.
 The runtime still rejects permissions granted to another identity. Neither observation
 identifies the cause of the older, isolated handoff 502.
 
+The [next installation run](https://github.com/Jcstack/harnesslift/actions/runs/50788329866)
+passed the standalone Windows gateway and monitor tests. Its isolated installer
+could not detect the architecture without the shell's processor variables.
+Windows builds now fall back to CPython's own x64 or ARM64 build tag if the
+machine name is empty. Unsupported build tags still fail closed.
+
 ## Earlier operator evidence
 
 Checked 2026-10-30. Existing user sessions and the authenticated service remained running. Temporary proxies received only a private localhost client key. No OAuth file, OpenAI project key, raw user transcript or production trading file entered these tests or this repository.

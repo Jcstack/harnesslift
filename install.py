@@ -99,7 +99,7 @@ def file_hash(path: Path) -> str:
 
 def verified_archive(root: Path, offline: Path | None) -> Path:
     system = platform.system()
-    machine = platform.machine().lower()
+    machine = runtime_bundle.host_machine()
     if machine == "amd64":
         machine = "x86_64"
     if system == "Windows" and machine == "aarch64":

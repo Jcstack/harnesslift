@@ -25,6 +25,15 @@ and [explicit proxy enrollment](QUOTA_RECOVERY.md#explicit-automatic-usage-proxy
 The private user account remains the trust boundary. A valid selector cannot
 protect a loader or executable that the same user has replaced.
 
+The workflow action revisions are pinned to verified release commits for
+[checkout v7.0.1](https://github.com/actions/checkout/releases/tag/v7.0.1),
+[setup-node v7.2.0](https://github.com/actions/setup-node/releases/tag/v7.2.0),
+[setup-python v7.1.0](https://github.com/actions/setup-python/releases/tag/v7.1.0)
+and [setup-go v7.1.0](https://github.com/actions/setup-go/releases/tag/v7.1.0).
+These use the Node 24 action runtime. Checkout credentials and automatic
+package-manager caches are disabled. On updates, compare the verified release
+commit, action inputs and runtime before changing the recorded hashes.
+
 ## Earlier security work
 
 Never commit or publish OAuth JSON, access or refresh tokens, API keys, `config.yaml`, `proxy.sha256`, proxy binaries, logs, Claude transcripts, model caches, or files from an installed runtime directory. This repository can be public; Git history must never contain credentials.

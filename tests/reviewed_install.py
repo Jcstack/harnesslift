@@ -87,6 +87,7 @@ def verify(bundle: Path, *, extended: bool):
             probe("probe_claude_stream_safety", "--proxy-binary", proxy, "--codex-executor", "--file-output",
                   "--client-timeout", "90", *options, timeout=660)
         if extended:
+            probe("probe_installed_modes", bundle, timeout=600)
             for family in ("current-sol", "current-astra", "terra", "luna"):
                 probe("probe_effort_roundtrip", proxy, "--family", family)
             for status in ("429", "503"):
