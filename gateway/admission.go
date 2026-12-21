@@ -87,9 +87,9 @@ func acceptsTextOnly(raw json.RawMessage, depth int) bool {
 	return true
 }
 
-// A local /effort change or a policy that removes Agent must not silently
-// turn Ultra into an ordinary single-agent request. Count-only requests have
-// no reasoning configuration, and child turns keep Claude's own controls.
+// A workflow policy can leave Agent and the base effort intact. Check both
+// tool declarations on the Messages side before translation or tool search.
+// Count-only requests have no effort. Child turns keep Claude's own controls.
 func permitsUltra(body []byte, h http.Header) bool {
 	bases := h.Values("X-HarnessLift-Ultra")
 	if len(bases) == 0 {
@@ -112,12 +112,16 @@ func permitsUltra(body []byte, h http.Header) bool {
 	if json.Unmarshal(body, &request) != nil || bases[0] == "" || request.Output.Effort != bases[0] {
 		return false
 	}
+	var agent, workflow bool
 	for _, tool := range request.Tools {
-		if tool.Name == "Agent" {
-			return true
+		switch tool.Name {
+		case "Agent":
+			agent = true
+		case "Workflow":
+			workflow = true
 		}
 	}
-	return false
+	return agent && workflow
 }
 
 func permitsRequest(models map[string]modelCapability, body []byte, h http.Header) bool {

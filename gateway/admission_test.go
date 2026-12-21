@@ -82,14 +82,18 @@ func TestAccountHoldAdmission(t *testing.T) {
 	}
 }
 
-func TestUltraRequiresCurrentEffortAndAgent(t *testing.T) {
-	raw := `{"output_config":{"effort":"xhigh"},"tools":[{"name":"Agent"}]}`
+func TestUltraRequiresCurrentEffortAndBothTools(t *testing.T) {
+	raw := `{"output_config":{"effort":"xhigh"},"tools":[{"name":"Agent"},{"name":"Workflow"}]}`
 	for _, test := range []struct {
 		class, request string
 		want           bool
 	}{
 		{"main", raw, true},
+		{"main", `{"output_config":{"effort":"xhigh"},"tools":[{"name":"Workflow","defer_loading":true},{"name":"Agent"}]}`, true},
+		{"main", `{"output_config":{"effort":"xhigh"},"tools":[{"name":"Agent"}]}`, false},
 		{"main", strings.Replace(raw, "Agent", "Read", 1), false},
+		{"main", strings.Replace(raw, "Workflow", "Agent", 1), false},
+		{"main", strings.Replace(raw, "Workflow", "mcp__fixture__Workflow", 1), false},
 		{"main", strings.Replace(raw, "xhigh", "max", 1), false},
 		{"main", "{}", false},
 		{"", "{}", false},

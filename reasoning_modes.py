@@ -68,8 +68,14 @@ def check_controls(mode: str, route: str, settings: dict | None, args: list[str]
     if os.environ.get("CLAUDE_CODE_GATEWAY_HINT_HEADERS", "1") != "1":
         raise ValueError("Bridge modes require Claude gateway hint headers")
     if mode == "ultra":
-        if "--bare" in before_end or custom.get("disableWorkflows") is True:
-            raise ValueError("Ultra needs Claude Code workflows enabled")
+        disabled = any(
+            key.upper() in {"CLAUDE_CODE_DISABLE_WORKFLOWS", "CLAUDE_CODE_SIMPLE"}
+            and str(value).strip().lower() in {"1", "true", "yes", "on"}
+            for source in (os.environ, custom.get("env", {}))
+            for key, value in source.items()
+        )
+        if "--bare" in before_end or custom.get("disableWorkflows") is True or disabled:
+            raise ValueError("Ultra requires Claude Code workflows. Use a regular effort when workflows are disabled")
         for i, arg in enumerate(before_end):
             option, equals, value = arg.partition("=")
             if option not in ("--tools", "--disallowedTools", "--disallowed-tools"):
@@ -82,9 +88,13 @@ def check_controls(mode: str, route: str, settings: dict | None, args: list[str]
                     values.append(item)
                 value = " ".join(values)
             tools = set(re.split(r"[,\s]+", value))
-            if (option == "--tools" and not tools.intersection({"default", "Agent", "Task"})
-                    or option != "--tools" and tools.intersection({"Agent", "Task", "Workflow", "*"})):
-                raise ValueError("Ultra needs a Claude Code tool selection that permits delegation")
+            if option == "--tools":
+                incompatible = "default" not in tools and (
+                    "Workflow" not in tools or not tools.intersection({"Agent", "Task"}))
+            else:
+                incompatible = bool(tools.intersection({"Agent", "Task", "Workflow", "*"}))
+            if incompatible:
+                raise ValueError("Ultra needs both Agent and Workflow. Use a regular effort with restricted tools")
     elif mode != "persistent":
         raise ValueError("Unknown bridge mode")
 
@@ -147,6 +157,16 @@ def require_mode_runtime(root: Path, manifest: dict | None) -> None:
             raise ValueError
     except (OSError, ValueError, RuntimeError):
         raise RuntimeError("Reasoning modes need a verified matching OAuth origin. Upgrade when idle") from None
+
+
+def require_mode_ingress(root: Path, running: str, selection: tuple[Path, dict, str]) -> None:
+    """A translator handoff can retain a listener with older mode checks."""
+    if running == selection[2]:
+        return
+    import runtime_bundle
+    _, active, _ = runtime_bundle.installed(root, running)
+    if active["binaries"]["ingress"] != selection[1]["binaries"]["ingress"]:
+        raise RuntimeError("The running ingress differs from the reviewed mode build. Upgrade when idle")
 
 
 def apply_headers(environment: dict, mode: str | None, base: str | None = None) -> None:

@@ -52,12 +52,33 @@ class ModeTests(unittest.TestCase):
         with patch.object(launcher, "ensure_service") as ensure, self.assertRaises(ValueError):
             launcher.run_session("claude", "sol", ["--persistent"], "unused", "api")
         ensure.assert_not_called()
-        for flags in (["--bare"], ["--tools", ""], ["--tools=Read,Write"],
+        for flags in (["--bare"], ["--tools", ""], ["--tools=Read,Write"], ["--tools", "Read", "Agent"],
+                      ["--tools=Workflow"], ["--tools=Agent,Task"],
                       ["--disallowedTools", "Agent"], ["--disallowed-tools=Read,Workflow"]):
             with self.subTest(flags=flags), self.assertRaises(ValueError):
                 modes.check_controls("ultra", "subscription", {}, flags)
-        for flags in (["--tools=default"], ["--tools", "Read", "Agent"], ["--", "--bare"]):
+        for flags in (["--tools=default"], ["--tools", "Read", "Agent", "Workflow"],
+                      ["--tools=Workflow,Agent"], ["--", "--bare"]):
             modes.check_controls("ultra", "subscription", {}, flags)
+
+    def test_workflow_policy_has_priority_and_only_affects_ultra(self):
+        for key in ("CLAUDE_CODE_DISABLE_WORKFLOWS", "CLAUDE_CODE_SIMPLE"):
+            for value in ("1", "true", "YES", "on"):
+                with self.subTest(key=key, value=value), patch.dict(os.environ, {key: value}, clear=True), \
+                        patch.object(launcher, "ensure_service") as ensure, \
+                        patch.object(modes, "require_client") as require_client:
+                    with self.assertRaisesRegex(ValueError, "workflows"):
+                        launcher.run_session("claude", "sol", ["--ultra"], "unused")
+                    ensure.assert_not_called()
+                    require_client.assert_not_called()
+                    self.assertEqual(os.environ[key], value)
+                    modes.check_controls("persistent", "subscription", {}, [])
+            with patch.dict(os.environ, {key: "0"}, clear=True):
+                modes.check_controls("ultra", "subscription", {"env": {key: "false"}}, [])
+                with self.assertRaisesRegex(ValueError, "workflows"):
+                    modes.check_controls("ultra", "subscription", {"env": {key: "1"}}, [])
+        with self.assertRaisesRegex(ValueError, "workflows"):
+            modes.check_controls("ultra", "subscription", {"disableWorkflows": True}, [])
 
     def test_catalog_roundtrip_uses_only_known_wire_levels(self):
         snapshot = bridge_models.catalog_snapshot({MODEL: ROW})
@@ -99,6 +120,29 @@ class ModeTests(unittest.TestCase):
                 modes.require_mode_runtime(root, manifest)
             with self.assertRaises(RuntimeError):
                 modes.require_mode_runtime(root, {"source": {"upstream": "old"}})
+
+    def test_translator_handoff_cannot_admit_an_older_mode_guard(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            proxy = root / "fixture-proxy"
+            ingress = root / "fixture-ingress"
+
+            def install(tag, listener):
+                proxy.write_bytes(tag.encode())
+                ingress.write_bytes(listener)
+                runtime_bundle.pack(proxy, ingress, root / tag)
+                return runtime_bundle.activate(root, root / tag)
+
+            legacy = install("legacy", b"agent-only")
+            compatible = install("compatible", b"both-tools")
+            current = install("current", b"both-tools")
+            selection = runtime_bundle.selected(root)
+            modes.require_mode_ingress(root, current, selection)
+            modes.require_mode_ingress(root, compatible, selection)
+            with self.assertRaisesRegex(RuntimeError, "running ingress"):
+                modes.require_mode_ingress(root, legacy, selection)
+            with self.assertRaises(RuntimeError):
+                modes.require_mode_ingress(root, "missing", selection)
 
     def test_auto_cutoff_preserves_explicit_policy(self):
         before = datetime(2027, 2, 16, 17, 59, tzinfo=timezone.utc)

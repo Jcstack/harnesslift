@@ -1090,14 +1090,18 @@ def run_session(mode: str, selected: str, claude_args: list[str], claude: str,
                                                   model, route, available_models=set(json.loads(catalog_json)))
     if managed:
         claude_environment_values = rolling_runtime.client_environment(ROOT, managed, claude_environment_values, directory)
-    manifest = None
+    selection = None
     if managed:
         import runtime_bundle
-        manifest = runtime_bundle.selected(ROOT)[1]
+        selection = runtime_bundle.selected(ROOT)
+        if not selection:
+            raise RuntimeError("The reviewed runtime is no longer selected")
+    manifest = selection[1] if selection else None
     if reasoning:
-        if not managed or rolling_runtime.endpoint_status(ROOT, managed).get("catalog_guard") is not True:
+        if not managed or not selection or rolling_runtime.endpoint_status(ROOT, managed).get("catalog_guard") is not True:
             raise RuntimeError("Reasoning modes require the reviewed ingress. Install the current runtime while idle")
         reasoning_modes.require_mode_runtime(ROOT, manifest)
+        reasoning_modes.require_mode_ingress(ROOT, managed["ingress_bundle"], selection)
     if reasoning == "persistent":
         reasoning_modes.apply_headers(claude_environment_values, reasoning)
         print("Persistent mode requested for main turns. The Codex origin manages a 24-hour budget. "

@@ -126,7 +126,10 @@ def exercise(parent: Path, bundle: Path, server: ThreadingHTTPServer):
                 smoke.MODEL = model
                 cursor = len(Origin.requests)
                 reads = server.registration_reads
-                result = invoke(*flags, "--restricted", "--strict-mcp-config", "--mcp-config",
+                controls = ["--restricted"]
+                if expected == "xhigh":
+                    controls.extend(["--tools", "Agent,Workflow,Read"])
+                result = invoke(*flags, *controls, "--strict-mcp-config", "--mcp-config",
                                 '{"mcpServers":{}}', "--permission-mode", "dontAsk",
                                 "--output-format", "json", "-p", "synthetic-mode-prompt")
                 assert b"FIXTURE" in result.stdout
@@ -147,11 +150,32 @@ def exercise(parent: Path, bundle: Path, server: ThreadingHTTPServer):
                     assert reasoning["experimental"]["persistent"]["deadline"] == "24h"
                     assert scope and scope not in scopes
                     scopes.add(scope)
-            for flags in (["--model", SOL, "--persistent"], ["--ultra", "--persistent"],
-                          ["--ultra", "--tools", ""], ["api", "--persistent"]):
+            rejected = (["--model", SOL, "--persistent"], ["--ultra", "--persistent"],
+                        ["--ultra", "--tools", ""], ["api", "--persistent"],
+                        ["--ultra", "--tools", "Agent,Read"],
+                        ["--ultra", "--settings", '{"env":{"CLAUDE_CODE_DISABLE_WORKFLOWS":"1"}}'])
+            for flags in rejected:
                 before = len(Origin.requests)
                 result = invoke(*flags, ok=False)
                 assert b"Bridge failed" in result.stderr and len(Origin.requests) == before
+            # The client can keep Agent and xhigh while dropping Workflow.
+            # Exercise the actual Messages guard with settings the launcher
+            # does not own. No prompt inspection or permission overrides.
+            smoke.MODEL = SOL
+            disabled = (["--restricted"], ["--setting-sources", "user"],
+                        ["--setting-sources", "", "--settings", '{"permissions":{"deny":["Workflow"]}}'])
+            policy = client / "settings.json"
+            policy.write_text('{"disableWorkflows":true}', encoding="utf-8")
+            for flags in disabled:
+                cursor = len(Origin.requests)
+                result = invoke("--ultra", *flags, "--strict-mcp-config", "--mcp-config",
+                                '{"mcpServers":{}}', "--permission-mode", "dontAsk",
+                                "--output-format", "json", "-p", "blocked-workflow-fixture", ok=False)
+                assert b"both Agent and Workflow" in result.stdout + result.stderr
+                assert all("blocked-workflow-fixture" not in json.dumps(req["input"])
+                           for req in Origin.requests[cursor:])
+                assert json.loads(policy.read_bytes())["disableWorkflows"] is True
+            return len(rejected), len(disabled)
     finally:
         if rolling_runtime.state(root):
             rolling_runtime.stop(root)
@@ -165,12 +189,13 @@ def main():
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            exercise(Path(temp).resolve(), bundle, server)
+            rejected, disabled = exercise(Path(temp).resolve(), bundle, server)
         finally:
             server.shutdown()
             worker.join(timeout=5)
     print(json.dumps({"synthetic_only": True, "installed_command_checks": 5,
-                      "catalog_expansion_before_inference": True, "refused_before_inference": 4}))
+                      "catalog_expansion_before_inference": True, "launcher_refusals": rejected,
+                      "workflow_policy_refusals": disabled, "refused_before_inference": rejected + disabled}))
 
 
 if __name__ == "__main__":

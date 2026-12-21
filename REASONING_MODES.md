@@ -62,27 +62,45 @@ fallback. Neither `ultra` nor `persistent` is sent as a fixed effort string.
 provide the local orchestration. Claude controls whether agents run and
 applies its permissions, hooks, tool selection and administrator policies.
 The bridge never launches the Codex agent. Delegation frequency, latency,
-quota consumption and results can differ from native Codex Ultra. Tool
-discovery can defer Workflow. The main request must offer Agent and still
-use the selected base. If a policy disables the tool, a model change makes
-the base invalid, or a manual effort change conflicts, the bridge refuses
-the request. Choose a compatible model or relaunch at a regular effort.
-Do not weaken tool permissions just to enable Ultra.
+quota consumption and results can differ from native Codex Ultra.
+
+The main Messages request must declare **both Agent and Workflow** and use
+the selected base. Checking just Agent and effort can miss a disabled
+workflow setting. The launcher checks explicit conflicts and the gateway
+checks the actual tool declarations before translation. A deferred declaration
+counts. A mention of a tool in a prompt does not. This check cannot prove
+that Claude will delegate or that a user keeps the Ultracode toggle on.
+
+With [workflows disabled](https://code.claude.com/docs/en/workflows)
+through `disableWorkflows`, `CLAUDE_CODE_DISABLE_WORKFLOWS=1`, or a policy
+that removes either tool, choose a regular effort. The default
+[`--restricted` tool set](https://code.claude.com/docs/en/cli-reference)
+on the tested clients also omits Workflow. The bridge never adds a missing
+tool, enables permissions or changes a stored workflow policy. A model
+change or a manual effort change that conflicts with the base also stops
+the request.
 
 ## Checks and troubleshooting
 
 Two short, isolated subscription requests on 2026-12-21 through the reviewed
 TLS endpoint returned their exact synthetic markers and ended normally.
-The Persistent request used GPT-6.3 Astra. The Ultra request used GPT-6.2 Sol
-at its advertised base with a non-executing Agent definition. These were
-Messages requests. The native Claude launch and tool configuration were
-tested separately with synthetic inference. No long-running task, real
-delegation, throughput or cost comparison was performed.
+The Persistent request used GPT-6.3 Astra. The Ultra backend check used
+GPT-6.2 Sol at its advertised base with a non-executing Agent definition.
+This preceded the stricter ingress check. An Agent-only request now fails
+locally. The final ingress and the native Claude launch were checked with
+synthetic inference, including the normal tool list and explicit workflow
+restrictions. No long-running task, real delegation, throughput or cost
+comparison was performed.
 
 - Select one mode per launch. Remove a second `--effort`, conflicting custom
   `effortLevel`, `ultracode` or `CLAUDE_CODE_EFFORT_LEVEL` setting. Preserve
   gateway hints. The separate Project API and stock-only installations reject
   these mode flags.
+- A translator upgrade can leave an older local listener running. Mode
+  launches verify that the installed listener for the active endpoint matches
+  the selected ingress binary. If the listener differs, finish existing work
+  before the [idle upgrade](RUNTIME.md#upgrade-and-rollback). A change to just
+  the translator can retain an identical listener.
 - The [client probe](tests/probe_reasoning_modes.py) runs a real Claude client,
   the catalog handler, TLS ingress and translator with a fake origin. It checks
   main payloads, advertised capabilities, ordinary launches after a mode,
@@ -96,8 +114,9 @@ delegation, throughput or cost comparison was performed.
 - With a trusted test client in `CLAUDE_CODEX_TEST_BIN`, run
   `python tests/probe_installed_modes.py runtime-bundle` for a [full command
   check](tests/probe_installed_modes.py). It creates a temporary installation,
-  generates the settings through the installed helper and checks five launches
-  and four rejected combinations with an owned, synthetic account registry.
+  generates the settings through the installed helper and checks five launches,
+  six launcher refusals and three workflow policy refusals with an owned,
+  synthetic account registry.
   It also adds a catalog row between discovery and publication, then checks
   the first launch and subsequent backend reuse.
 - A catalog row proves local registration only. If the bridge reports a rejected

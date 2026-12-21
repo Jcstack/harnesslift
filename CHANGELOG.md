@@ -10,8 +10,9 @@ HarnessLift versions describe this wrapper and documentation, independently of t
   verified sources. Keep the stock-only option explicit. Pin Claude Code
   2.1.353 in the fixture and refresh the optional hash-locked wheels.
 - Support [Persistent and Ultra](REASONING_MODES.md) as launch modes, enforce
-  current account capabilities, reject changed Ultra settings and preserve
-  ordinary effort levels. Warn at the announced auto-review cutoff.
+  current account capabilities and preserve ordinary effort levels. Reject
+  an Ultra request if its effort changes or Agent or Workflow is missing.
+  Warn at the announced auto-review cutoff.
 - Recognize a rejected Codex login separately from transient 503 errors,
   provide same-owner renewal, serialize managed account transitions, and
   summarize stream failures without raw log data.

@@ -325,7 +325,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if g.catalogGuard && r.Method == http.MethodPost && r.URL.Path == "/v1/messages" && !permitsUltra(body, r.Header) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"Ultra needs the advertised base effort and Claude Agent tool on main turns. Check tool permissions and relaunch with the desired mode."}}`)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"Ultra needs the advertised base effort and both Agent and Workflow on main turns. If workflows or tools are restricted, relaunch without Ultra."}}`)
 		return
 	}
 	if g.catalogGuard && r.Method == http.MethodPost && (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && !permitsRequest(b.catalog, body, r.Header) {

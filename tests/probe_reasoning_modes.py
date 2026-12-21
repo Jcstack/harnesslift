@@ -66,7 +66,9 @@ def exercise(root, bundle, binary, port, claude):
     runtime_bundle.private_dir(config)
     env.update(CLAUDE_CONFIG_DIR=str(config), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
                CLAUDE_CODEX_STATUSLINE_ADAPTER="0", CLAUDE_CODEX_PDF_GUARD="0",
-               CLAUDE_CODE_MAX_RETRIES="0", DISABLE_TELEMETRY="1")
+               CLAUDE_CODE_MAX_RETRIES="0", DISABLE_TELEMETRY="1",
+               HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9",
+               NO_PROXY="127.0.0.1,localhost")
     # Exercise the real pinned catalog handler with mock credentials. Only
     # the selected-account registration and inference endpoint are simulated.
     with temporary_codex_translator(binary, port, model=ASTRA, additional_models=(SOL,)) as (local, key, _):
@@ -136,12 +138,15 @@ def exercise(root, bundle, binary, port, claude):
                     (ASTRA, "--persistent", ["--persistence"]), (ASTRA, "--ultra", ["--ultra"]),
                     (SOL, "--ultra", ["--effort=ultra"]), (SOL, "", ["--effort", "high"]),
                     (ASTRA, "--persistent", ["--effort", "persistent"])):
-                # Also cover the normal tool list. Claude may defer Workflow
-                # until discovery, but Agent must still be usable by the model.
-                tools = [] if option == "--ultra" and selected == SOL else ["--tools", "Agent,Workflow,Read"]
-                args = flags + ["--restricted", "--strict-mcp-config", "--mcp-config",
+                # Restricted mode removes Workflow from the default set.
+                # Check the regular list with an empty settings scope and the
+                # explicit list in restricted mode. The fixture invokes neither.
+                standard = option == "--ultra" and selected == SOL
+                controls = (["--setting-sources", ""] if standard else
+                            ["--restricted", "--tools", "Agent,Workflow,Read"])
+                args = flags + [*controls, "--strict-mcp-config", "--mcp-config",
                         '{"mcpServers":{}}', "--permission-mode", "dontAsk", "--output-format", "json",
-                        *tools, "-p", "synthetic-mode-prompt"]
+                        "-p", "synthetic-mode-prompt"]
                 with patch.object(smoke, "MODEL", selected):
                     choose_default = flags == ["--persistence"]
                     assert launcher.run_session("claude", "sol" if choose_default else selected,
