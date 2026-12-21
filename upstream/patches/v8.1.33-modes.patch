@@ -106,16 +106,20 @@ index 0000000000000000000000000000000000000000..b6d98975056acd7310625459eef8628c
 +}
 diff --git a/internal/runtime/executor/codex_bridge_modes_test.go b/internal/runtime/executor/codex_bridge_modes_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..77681999ce6fe287e7aeb3e1d2921624f95228b5
+index 0000000000000000000000000000000000000000..9cba890c4d713711493a42bc0ccac6d2aa6a20e2
 --- /dev/null
 +++ b/internal/runtime/executor/codex_bridge_modes_test.go
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,219 @@
 +package executor
 +
 +import (
++	"io"
 +	"net/http"
++	"net/http/httptest"
 +	"strings"
 +	"testing"
++	"testing/synctest"
++	"time"
 +
 +	"github.com/MoeForge/moego/ojson"
 +	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -210,28 +214,118 @@ index 0000000000000000000000000000000000000000..77681999ce6fe287e7aeb3e1d2921624
 +	if h.Get("X-Session-Id") != bridgeScope || h.Get("Session-Id") != "" || h.Get("Session_id") != "" || h.Get(bridgePersistentHeader) != "" {
 +		t.Fatal("scope aliases survived")
 +	}
-+	exec := NewCodexWebsocketsExecutor(&config.Config{})
-+	var deadlines []string
-+	for i := 0; i < 2; i++ {
-+		if i == 1 {
-+			_ = d.SetRaw("input.-1", `{"type":"function_call","name":"clock","call_id":"call_demo","arguments":"{}"}`)
-+			_ = d.SetRaw("input.-1", `{"type":"function_call_output","call_id":"call_demo","output":"fixture"}`)
++	synctest.Test(t, func(t *testing.T) {
++		exec := NewCodexWebsocketsExecutor(&config.Config{})
++		first := time.Now().UTC()
++		// Exercise time-separated tool results and an independent invocation.
++		for i := 0; i < 5; i++ {
++			switch i {
++			case 1:
++				_ = d.SetRaw("input.-1", `{"type":"function_call","name":"clock","call_id":"call_demo","arguments":"{}"}`)
++				_ = d.SetRaw("input.-1", `{"type":"function_call_output","call_id":"call_demo","output":"fixture"}`)
++			case 2:
++				_ = d.SetRaw("input.-1", `{"role":"assistant","phase":"commentary","content":"progress"}`)
++				_ = d.SetRaw("input.-1", `{"role":"user","content":"continue"}`)
++			case 3:
++				h.Set("X-Session-Id", "v1-00112233445566778899aabbccddee00")
++			case 4:
++				h.Set("X-Session-Id", bridgeScope)
++				_ = d.SetRaw("input.-1", `{"role":"assistant","phase":"final_answer","content":"done"}`)
++				_ = d.SetRaw("input.-1", `{"role":"user","content":"new task"}`)
++			}
++			req := cliproxyexecutor.Request{Model: bridgeModel, Payload: d.Bytes()}
++			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: req.Payload, Headers: h,
++				Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "bridge-synthetic-caller"}}
++			result, err := exec.prepareCodexWebsocketStream(t.Context(), codexOAuthTestAuth("https://example.invalid"), req, opts)
++			if err != nil {
++				t.Fatal(err)
++			}
++			body := ojson.ParseBytes(result.clientBody)
++			start := first
++			if i >= 3 {
++				start = time.Now().UTC()
++			}
++			checkPreparedBridgeTurn(t, body, start.Add(24*time.Hour))
++			time.Sleep(30 * time.Minute)
 +		}
-+		req := cliproxyexecutor.Request{Model: bridgeModel, Payload: d.Bytes()}
-+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: req.Payload, Headers: h}
-+		result, err := exec.prepareCodexWebsocketStream(t.Context(), codexOAuthTestAuth("https://example.invalid"), req, opts)
++	})
++}
++
++func checkPreparedBridgeTurn(t *testing.T, body ojson.Result, cutoff time.Time) {
++	t.Helper()
++	if body.Get("reasoning.experimental.persistent").Exists() || body.Get("reasoning.effort").String() != "disabled" ||
++		body.Get("tools.#(type==\"clock\")").Exists() || !body.Get("tools.#(name==\"clock\")").Exists() ||
++		strings.Count(body.Raw, "The task deadline is ") != 1 ||
++		!strings.Contains(body.Raw, "The task deadline is "+cutoff.UTC().Format("2006-01-02 15:04:05 UTC")) {
++		t.Fatal("expected a single fixed deadline, an ordinary local function and no SDK clock in the prepared OAuth request")
++	}
++}
++
++func TestBridgePersistentOAuthHTTPStreamAndJSON(t *testing.T) {
++	d := ojson.NewDocString(bridgeInput)
++	scope, err := bridgePersistent(bridgeOptions("main"), bridgeModel, bridgeRoute, false, d)
++	if err != nil {
++		t.Fatal(err)
++	}
++	captures := make(chan ojson.Result, 2)
++	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path != "/responses" || r.Header.Get(bridgePersistentHeader) != "" || r.Header.Get("X-HarnessLift-Ultra") != "" {
++			t.Error("unexpected route or leaked bridge mode header")
++		}
++		body, err := io.ReadAll(r.Body)
 +		if err != nil {
++			t.Error(err)
++			w.WriteHeader(400)
++			return
++		}
++		captures <- ojson.ParseBytes(body)
++		w.Header().Set("Content-Type", "text/event-stream")
++		_, _ = w.Write([]byte(`data: {"type":"response.completed","response":{"id":"resp_fixture","object":"response","status":"completed","model":"gpt-6.3-astra","output":[{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}` + "\n\n"))
++	}))
++	defer provider.Close()
++	exec := NewCodexExecutor(&config.Config{})
++	h := make(http.Header)
++	setBridgeTurnScope(h, scope)
++	caller := provider.URL
++	var cutoff time.Time
++	for _, stream := range []bool{false, true} {
++		req := cliproxyexecutor.Request{Model: bridgeModel, Payload: d.Bytes()}
++		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, Stream: stream, OriginalRequest: req.Payload, Headers: h,
++			Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: caller}}
++		auth := codexOAuthTestAuth(provider.URL)
++		before := time.Now().UTC()
++		if stream {
++			result, err := exec.ExecuteStream(t.Context(), auth, req, opts)
++			if err != nil {
++				t.Fatal(err)
++			}
++			for chunk := range result.Chunks {
++				if chunk.Err != nil {
++					t.Fatal(chunk.Err)
++				}
++			}
++		} else if _, err := exec.Execute(t.Context(), auth, req, opts); err != nil {
 +			t.Fatal(err)
 +		}
-+		body := ojson.ParseBytes(result.clientBody)
-+		if body.Get("reasoning.experimental.persistent").Exists() || body.Get("reasoning.effort").String() != "disabled" ||
-+			body.Get("tools.#").Int() != 1 || body.Get("tools.0.type").String() != "function" || strings.Count(body.Raw, "The task deadline is ") != 1 {
-+			t.Fatal("unexpected prepared OAuth request")
++		select {
++		case body := <-captures:
++			if cutoff.IsZero() {
++				_, suffix, _ := strings.Cut(body.Raw, "The task deadline is ")
++				const layout = "2006-01-02 15:04:05 UTC"
++				if len(suffix) < len(layout) {
++					t.Fatal("missing deadline")
++				}
++				parsed, err := time.Parse(layout, suffix[:len(layout)])
++				if err != nil || parsed.Before(before.Add(24*time.Hour-time.Second)) || parsed.After(time.Now().Add(24*time.Hour)) {
++					t.Fatal("incorrect initial budget")
++				}
++				cutoff = parsed
++			}
++			checkPreparedBridgeTurn(t, body, cutoff)
++		default:
++			t.Fatal("provider never received the request")
 +		}
-+		_, suffix, _ := strings.Cut(body.Raw, "The task deadline is ")
-+		deadlines = append(deadlines, strings.SplitN(suffix, "\"", 2)[0])
-+	}
-+	if deadlines[0] == "" || deadlines[0] != deadlines[1] {
-+		t.Fatal("tool continuation changed the deadline")
++		_ = d.SetRaw("input.-1", `{"type":"function_call","name":"clock","call_id":"call_http","arguments":"{}"}`)
++		_ = d.SetRaw("input.-1", `{"type":"function_call_output","call_id":"call_http","output":"safe"}`)
 +	}
 +}

@@ -24,7 +24,7 @@ jobs:
           node-version: '24'
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
           cache: false
       - name: Install the integrity-locked headless client
         shell: bash
@@ -32,28 +32,13 @@ jobs:
           set -euo pipefail
           npm ci --prefix tests/claude-client --ignore-scripts --no-audit --no-fund
           python tests/claude_fixture.py
-      - name: Reconstruct and build the selected source profile
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --filter=blob:none --no-checkout https://github.com/router-for-me/CLIProxyAPI.git upstream-source
-          git -C upstream-source fetch --depth 1 origin 9717e325ba6ab2c7483ea93ccb5f2047eb2e7dd5
-          git -C upstream-source checkout --detach FETCH_HEAD
-          python - <<'PY'
-          import subprocess
-          import runtime_bundle
-          for name in runtime_bundle.LEGACY_PATCHES:
-              patch = runtime_bundle.SOURCE / 'upstream' / 'patches' / name
-              subprocess.run(['git', '-C', 'upstream-source', 'apply', str(patch)], check=True)
-          PY
-          cd upstream-source
-          go mod verify
-          go build -o ../selected.exe ./cmd/server
+      - name: Verify and build the current source profile
+        run: python build_runtime.py --output reviewed --check
       - name: Check shared parallel-tool protocol fixtures without claiming console-key coverage
         shell: bash
         run: |
           set -euo pipefail
-          python tests/probe_parallel_stream.py selected.exe --two-layer-eof-origin selected.exe
+          python tests/probe_parallel_stream.py reviewed/cli-proxy-api.exe --two-layer-eof-origin reviewed/cli-proxy-api.exe
   posix:
     timeout-minutes: 20
     strategy:
@@ -75,7 +60,7 @@ jobs:
           node-version: '24'
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
           cache: false
       - name: Install the integrity-locked interactive client
         shell: bash
@@ -83,23 +68,8 @@ jobs:
           set -euo pipefail
           npm ci --prefix tests/claude-client --ignore-scripts --no-audit --no-fund
           python tests/claude_fixture.py
-      - name: Reconstruct and build the selected source profile
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --filter=blob:none --no-checkout https://github.com/router-for-me/CLIProxyAPI.git upstream-source
-          git -C upstream-source fetch --depth 1 origin 9717e325ba6ab2c7483ea93ccb5f2047eb2e7dd5
-          git -C upstream-source checkout --detach FETCH_HEAD
-          python - <<'PY'
-          import subprocess
-          import runtime_bundle
-          for name in runtime_bundle.LEGACY_PATCHES:
-              patch = runtime_bundle.SOURCE / 'upstream' / 'patches' / name
-              subprocess.run(['git', '-C', 'upstream-source', 'apply', str(patch)], check=True)
-          PY
-          cd upstream-source
-          go mod verify
-          go build -o ../selected ./cmd/server
+      - name: Verify and build the current source profile
+        run: python build_runtime.py --output reviewed --check
       - name: Interrupt active streams and native backoff, then continue in the same process
         shell: bash
         run: |
@@ -107,7 +77,7 @@ jobs:
           for family in sol astra; do
             for mode in active backoff; do
               for key in escape ctrl-c; do
-                python tests/probe_interactive_retry_cancel.py selected --origin-binary selected --family "$family" --mode "$mode" --interrupt-key "$key"
+                python tests/probe_interactive_retry_cancel.py reviewed/cli-proxy-api --origin-binary reviewed/cli-proxy-api --family "$family" --mode "$mode" --interrupt-key "$key"
               done
             done
           done
@@ -117,7 +87,7 @@ jobs:
           set -euo pipefail
           for family in sol astra; do
             for key in escape ctrl-c; do
-              python tests/probe_interactive_tool_cancel.py selected --origin-binary selected --family "$family" --interrupt-key "$key"
+              python tests/probe_interactive_tool_cancel.py reviewed/cli-proxy-api --origin-binary reviewed/cli-proxy-api --family "$family" --interrupt-key "$key"
             done
           done
       - name: Repeat tool interruption with a byte-identical client at another path
@@ -129,6 +99,6 @@ jobs:
           chmod +x alternate-client/claude
           for family in sol astra; do
             for key in escape ctrl-c; do
-              python tests/probe_interactive_tool_cancel.py selected --origin-binary selected --family "$family" --interrupt-key "$key" --client-binary alternate-client/claude
+              python tests/probe_interactive_tool_cancel.py reviewed/cli-proxy-api --origin-binary reviewed/cli-proxy-api --family "$family" --interrupt-key "$key" --client-binary alternate-client/claude
             done
           done

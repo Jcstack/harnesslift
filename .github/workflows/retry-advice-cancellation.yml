@@ -1,4 +1,4 @@
-name: retry-advice-cancellation
+name: legacy-v8.0.46-retry-advice-cancellation
 
 on:
   workflow_dispatch:
@@ -19,6 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 066e92bf5f7f664ea5b600d837ee609a3c9b24fb
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -46,8 +47,8 @@ jobs:
           python - <<'PY'
           import subprocess
           import runtime_bundle
-          assert 'retry-advice-candidate.patch' not in runtime_bundle.LEGACY_PATCHES
-          for name in runtime_bundle.LEGACY_PATCHES:
+          assert 'retry-advice-candidate.patch' not in runtime_bundle.PATCHES
+          for name in runtime_bundle.PATCHES:
               patch = runtime_bundle.SOURCE / 'upstream' / 'patches' / name
               subprocess.run(['git', '-C', 'upstream-source', 'apply', str(patch)], check=True)
           PY

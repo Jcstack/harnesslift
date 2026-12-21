@@ -1,5 +1,6 @@
 """Only owned isolated processes, synthetic local state and no model calls."""
 
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 import controller_store as store
 import install
@@ -77,6 +79,15 @@ class CooperativeWatcher(unittest.TestCase):
             if time.monotonic() > deadline:
                 self.fail("Synthetic monitor did not publish its private record")
             time.sleep(.05)
+
+    def test_handoff_acknowledgement_accepts_only_complete_live_lf_or_crlf_frames(self):
+        for value in (b"waiting", b"a" * 64):
+            for suffix, alive, expected in ((b"\n", True, True), (b"\r\n", True, True),
+                                            (b" \n", True, False), (b"\r\r\n", True, False),
+                                            (b"", True, False), (b"\n", False, False)):
+                with self.subTest(length=len(value), suffix=suffix, alive=alive):
+                    child = SimpleNamespace(stdout=io.BytesIO(value + suffix), poll=lambda: None if alive else 1)
+                    self.assertEqual(quota_transition._ready(child, value + b"\n"), expected)
 
     def test_owned_handoff_waits_for_old_query_and_preserves_ledger(self):
         self.install()

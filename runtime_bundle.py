@@ -13,10 +13,6 @@ import sys
 
 
 SOURCE = Path(__file__).resolve().parent
-LEGACY_UPSTREAM = "9717e325ba6ab2c7483ea93ccb5f2047eb2e7dd5"
-LEGACY_PATCHES = ("12d97cf-inline-tools-backport.patch", "12d97cf-deferred-tools.patch", "web-search-replay.patch", "loopback-tls.patch", "url-citations.patch", "native-compaction-v2.patch", "incomplete-tool-guard.patch", "effort-downgrade-guard.patch", "midconversation-effort.patch", "forwarded-incomplete-stream-candidate.patch", "codex-stream-observation-candidate.patch", "claude-error-compat.patch", "codex-http-observation.patch", "empty-text-boundary.patch", "codex-upstream-link-candidate.patch")
-
-
 ORIGIN_VERSION = "8.1.33"
 UPSTREAM = "eaa493953b0e41801e6db03d7deda2367e3f0bab"
 PATCHES = ("v8.1.33-messages.patch", "v8.1.33-executor.patch",

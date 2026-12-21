@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -26,11 +27,26 @@ func fixture(t *testing.T) (*gateway, string, func(string, *httptest.Server, str
 		t.Fatal(err)
 	}
 	if runtime.GOOS == "windows" {
-		script := `$ErrorActionPreference='Stop'; $u=[Security.Principal.WindowsIdentity]::GetCurrent().User; $a=New-Object Security.AccessControl.DirectorySecurity; $a.SetOwner($u); $a.SetAccessRuleProtection($true,$false); $r=New-Object Security.AccessControl.FileSystemAccessRule($u,'FullControl','ContainerInherit,ObjectInherit','None','Allow'); $a.AddAccessRule($r); (Get-Item -LiteralPath $env:CLAUDE_CODEX_INGRESS_ROOT).SetAccessControl($a)`
-		cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
-		cmd.Env = append(os.Environ(), "CLAUDE_CODEX_INGRESS_ROOT="+root)
-		if cmd.Run() != nil {
-			t.Fatal("could not lock fixture NTFS directory")
+		// Avoid repeated PowerShell module discovery in a restricted build
+		// environment. The production DACL check still runs in newGateway.
+		current, err := user.Current()
+		if err != nil || !strings.HasPrefix(current.Uid, "S-1-") {
+			t.Fatal("could not identify Windows fixture owner")
+		}
+		system := os.Getenv("SystemRoot")
+		if !filepath.IsAbs(system) {
+			t.Fatal("expected an absolute Windows system root")
+		}
+		icacls := filepath.Join(system, "System32", "icacls.exe")
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		for _, args := range [][]string{
+			{root, "/grant:r", "*" + current.Uid + ":(OI)(CI)F"},
+			{root, "/inheritance:r"},
+		} {
+			if err := exec.CommandContext(ctx, icacls, args...).Run(); err != nil {
+				t.Fatal("could not lock fixture NTFS directory")
+			}
 		}
 	}
 	key := strings.Repeat("f", 32)

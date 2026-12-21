@@ -33,6 +33,21 @@ establish external connectivity. The [platform tests](tests/test_login_platforms
 cover unit ownership, refusal and classifications. Actual restart and login
 behavior on each target machine remains a separate acceptance step.
 
+## Windows test controls
+
+The [first v8.1.33 workflow](https://github.com/Jcstack/harnesslift/actions/runs/50785779607)
+reported a retained monitor in two Windows jobs. The successor wrote text
+acknowledgments to a binary pipe, which allows platform-specific newlines.
+Both ends now write explicit LF frames. The parent also recognizes an exact
+legacy CRLF frame and rejects missing terminators, extra whitespace and dead
+peers. The owned handoff still has to acquire the original monitor lock.
+
+The same run passed the standalone Windows gateway job but reached its
+three-minute package timeout while starting PowerShell for another fixture
+ACL in the isolated build. The fixture now uses bounded calls to the system
+`icacls.exe` and preserves the normal runtime ACL check. Neither observation
+identifies the cause of the older, isolated handoff 502.
+
 ## Earlier operator evidence
 
 Checked 2026-10-30. Existing user sessions and the authenticated service remained running. Temporary proxies received only a private localhost client key. No OAuth file, OpenAI project key, raw user transcript or production trading file entered these tests or this repository.

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import secrets
 import subprocess
 import sys
@@ -96,14 +97,17 @@ def _ready(child: subprocess.Popen, expected: bytes, *, timeout: float = 10) -> 
     worker = threading.Thread(target=read, daemon=True)
     worker.start()
     try:
-        return messages.get(timeout=timeout) == expected and child.poll() is None
+        # v1 peers using text stdout on Windows add CR before LF. Accept only
+        # that exact framing change, never strip a prefix, space or extra CR.
+        frame = messages.get(timeout=timeout)
+        return frame in (expected, expected.removesuffix(b"\n") + b"\r\n") and child.poll() is None
     except queue.Empty:
         return False
 
 
 def _valid(root: Path, proposal: dict) -> bool:
     return (runtime_bundle.valid_identity(proposal.get("new")) and _fresh(proposal, "requested_at")
-            and isinstance(proposal.get("nonce"), str) and len(proposal["nonce"]) == 32
+            and isinstance(proposal.get("nonce"), str) and re.fullmatch("[0-9a-f]{32}", proposal["nonce"]) is not None
             and proposal.get("old") == process_identity.stamp(os.getpid())
             and _controller(root).current_generation(root) == proposal["new"])
 
@@ -159,13 +163,19 @@ def successor(root: Path, monitor_lock, watch_owned) -> int:
     proposal = _read(target)
     if not _fresh(proposal, "requested_at") or proposal.get("new") != loader.loaded_generation(root):
         return 1
-    print(proposal["new"], flush=True)
-    if sys.stdin.readline(40) != proposal["nonce"] + "\n":
+    if not isinstance(proposal.get("nonce"), str) or not re.fullmatch("[0-9a-f]{32}", proposal["nonce"]):
+        return 1
+    # Both ends of this private pipe use binary LF frames, independent of the
+    # platform's console codec and newline conversion.
+    sys.stdout.buffer.write((proposal["new"] + "\n").encode("ascii"))
+    sys.stdout.buffer.flush()
+    if sys.stdin.buffer.readline(40) != (proposal["nonce"] + "\n").encode("ascii"):
         return 1
     loader.ensure_current(root)
     if _read(target) != proposal:
         return 1
-    print("waiting", flush=True)
+    sys.stdout.buffer.write(b"waiting\n")
+    sys.stdout.buffer.flush()
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         with monitor_lock(directory) as acquired:

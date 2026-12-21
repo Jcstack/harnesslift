@@ -79,7 +79,11 @@ Do not weaken tool permissions just to enable Ultra.
   the catalog handler, TLS ingress and translator with a fake origin. It checks
   main payloads, advertised capabilities, ordinary launches after a mode,
   separate scopes and unsupported combinations. The [executor tests](upstream/patches/v8.1.33-modes.patch)
-  exercise the subsequent OAuth conversion locally. The [admission tests](gateway/admission_test.go)
+  exercise the subsequent OAuth conversion locally for both HTTP response
+  formats. A simulated clock advances 30 minutes between turns to verify that
+  tool results and mid-task instructions preserve the deadline. A separate
+  launch or a new user task after a final answer gets a fresh budget.
+  The [admission tests](gateway/admission_test.go)
   cover account changes, request classes, tools, effort and modality.
 - A catalog row proves local registration only. If the bridge reports a rejected
   Codex login, use the [same-account recovery procedure](ACCOUNTS.md#renew-the-current-login).

@@ -28,7 +28,7 @@ jobs:
           node-version: '24'
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
           cache: false
       - name: Check route defaults, operator overrides and private error categories
         run: python -m unittest tests.test_bridge tests.test_session_audit tests.test_diagnostics -q
@@ -46,29 +46,19 @@ jobs:
             python tests/probe_auto_classifier.py --route "$route" --verdict allow
             python tests/probe_auto_classifier.py --route "$route" --verdict deny
             python tests/probe_auto_classifier.py --route "$route" --verdict allow --deny-rule
+            python tests/probe_auto_classifier.py --route "$route" --verdict deny --server-unavailable
           done
-      - name: Reconstruct and build the selected source profile
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --filter=blob:none --no-checkout https://github.com/router-for-me/CLIProxyAPI.git upstream-source
-          git -C upstream-source fetch --depth 1 origin 9717e325ba6ab2c7483ea93ccb5f2047eb2e7dd5
-          git -C upstream-source checkout --detach FETCH_HEAD
-          python - <<'PY'
-          import subprocess
-          import runtime_bundle
-          for name in runtime_bundle.LEGACY_PATCHES:
-              subprocess.run(['git', '-C', 'upstream-source', 'apply', str(runtime_bundle.SOURCE / 'upstream/patches' / name)], check=True)
-          PY
-          cd upstream-source
-          go mod verify
-          go build -o ../selected.exe ./cmd/server
+      - name: Verify and build the current source profile
+        run: python build_runtime.py --output reviewed --check
       - name: Preserve native permission outcomes through two Codex translators
         shell: bash
         run: |
           set -euo pipefail
+          proxy=reviewed/cli-proxy-api
+          if [[ "$RUNNER_OS" == Windows ]]; then proxy+=.exe; fi
           for route in subscription api; do
-            python tests/probe_auto_classifier.py --route "$route" --verdict allow --proxy-binary selected.exe --origin-binary selected.exe
-            python tests/probe_auto_classifier.py --route "$route" --verdict deny --proxy-binary selected.exe --origin-binary selected.exe
-            python tests/probe_auto_classifier.py --route "$route" --verdict allow --deny-rule --proxy-binary selected.exe --origin-binary selected.exe
+            python tests/probe_auto_classifier.py --route "$route" --verdict allow --proxy-binary "$proxy" --origin-binary "$proxy"
+            python tests/probe_auto_classifier.py --route "$route" --verdict deny --proxy-binary "$proxy" --origin-binary "$proxy"
+            python tests/probe_auto_classifier.py --route "$route" --verdict allow --deny-rule --proxy-binary "$proxy" --origin-binary "$proxy"
+            python tests/probe_auto_classifier.py --route "$route" --verdict deny --server-unavailable --proxy-binary "$proxy" --origin-binary "$proxy"
           done
