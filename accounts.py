@@ -500,7 +500,24 @@ def switch_lock(root: Path, *, wait_seconds: float = 0):
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
 
 
+class CatalogExpanded(RuntimeError):
+    """An additive registration refresh before publication, with no inference."""
+
+    def __init__(self, owner: tuple[str, str], models: dict):
+        super().__init__("Model registration expanded during preparation. The previous catalog was not published")
+        self.owner = owner
+        self.models = models
+
+
+def only_additions(before: dict, after: dict) -> bool:
+    return bool(before) and before.keys() < after.keys() and all(after[k] == v for k, v in before.items())
+
+
 def selected_catalog(root: Path, management: Management) -> dict:
+    return bound_catalog(root, management)[1]
+
+
+def bound_catalog(root: Path, management: Management) -> tuple[tuple[str, str], dict]:
     """Read one selected account's local proxy registration, without inference.
 
     Registry membership and metadata are not a live provider entitlement check.
@@ -545,10 +562,14 @@ def selected_catalog(root: Path, management: Management) -> dict:
         models = json.loads(completed.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
         raise RuntimeError("Could not verify the selected account model catalog") from None
-    if (current() != (name, identity) or not isinstance(models, dict) or not models
-            or models != expected):
+    if current() != (name, identity) or not isinstance(models, dict) or not models:
         raise RuntimeError("Selected account model catalog is inconsistent; no catalog was published")
-    return models
+    if only_additions(expected, models):
+        # The next read must independently confirm the entire expanded set.
+        raise CatalogExpanded((name, identity), models)
+    if models != expected:
+        raise RuntimeError("Selected account model catalog is inconsistent; no catalog was published")
+    return (name, identity), models
 
 
 def account_hold_path(root: Path) -> Path:

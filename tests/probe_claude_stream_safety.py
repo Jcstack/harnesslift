@@ -296,7 +296,9 @@ def main():
         modes = tuple(dict.fromkeys(args.case))
     for mode in modes:
         with tempfile.TemporaryDirectory(prefix="bridge-stream-safety-", dir=os.environ.get("RUNNER_TEMP")) as temporary:
-            root = Path(temporary)
+            # On Windows the default temporary path can contain 8.3 aliases.
+            # Give the hook, cwd, directory grant and tool one canonical root.
+            root = Path(temporary).resolve(strict=True)
             root.chmod(0o700)
             work = root / "work"
             work.mkdir()
@@ -313,6 +315,8 @@ if event.get("hook_event_name")=="PreToolUse":
     except (KeyError,TypeError,ValueError,OSError):
         same=False
     allowed=event.get("tool_name")=="Write" and same and data.get("content")=="SYNTHETIC"
+    with pathlib.Path(sys.argv[1]).with_suffix(".decisions").open("a", encoding="ascii") as handle:
+        handle.write(("allow" if allowed else "deny_input" if same else "deny_path")+"\\n")
     print(json.dumps({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow" if allowed else "deny","permissionDecisionReason":"Owned synthetic fixture only"}}))
 else:
     with pathlib.Path(sys.argv[1]).open("a") as handle:
@@ -413,6 +417,9 @@ else:
                         "stdout_characters": len(result.stdout), "stderr_characters": len(result.stderr), "requests": len(server.requests)}), flush=True)
                     raise
                 hooks = marker.read_text(encoding="utf-8").splitlines() if marker.exists() else []
+                decisions_path = marker.with_suffix(".decisions")
+                decisions = decisions_path.read_text(encoding="ascii").splitlines() if decisions_path.is_file() else []
+                decision_counts = {name: decisions.count(name) for name in ("allow", "deny_input", "deny_path")}
                 target = work / "owned.txt"
                 succeeded = result.returncode == 0 and final.get("is_error") is False
                 reasoning_semantics_preserved = False
@@ -420,6 +427,7 @@ else:
                     assert server.requests, "Client never reached the synthetic endpoint"
                     if mode == "healthy":
                         assert succeeded, "Healthy fixture did not complete successfully"
+                        assert decisions == ["allow"], "Expected one explicit synthetic approval"
                     if args.require_recovery:
                         assert succeeded, "The real client did not recover from the synthetic failure"
                     if args.require_failure:
@@ -440,6 +448,7 @@ else:
                             assert reasoning_semantics_preserved, "Exhausted empty-text retries changed requested semantics"
                     if mode == "denied_target":
                         assert not succeeded and not target.exists() and not (work / "blocked.txt").exists() and not hooks, "Scoped handler did not deny the other target"
+                        assert decisions and set(decisions) == {"deny_path"}, "Expected explicit denial for a different target"
                     assert len(hooks) <= 1, "A stream interruption executed the same logical write twice"
                     incomplete_tool = mode in ("max_partial_arguments", "max_arguments_done", "max_item_incomplete",
                                                "max_item_incomplete_then_completed")
@@ -471,9 +480,11 @@ else:
                         "reported_success": succeeded, "requests": len(server.requests), "write_hook_count": len(hooks),
                         "file_exists": target.exists(), "exact_content": target.is_file() and target.read_text(encoding="utf-8") == "SYNTHETIC",
                         "permission_denials_count": len(final.get("permission_denials", [])),
+                        "pre_tool_decisions": decision_counts, "temporary_path_was_canonical": Path(temporary) == root,
                         "request_metadata": server.requests, "client_error_hints": result_hints(final.get("errors", []))}), flush=True)
                     raise
                 metrics.append({"cut_after": mode, "reported_success": succeeded, "requests": len(server.requests),
+                    "pre_tool_decisions": decision_counts,
                     "write_hook_count": len(hooks), "followup_has_tool_result": any(request["has_tool_result"] for request in server.requests[1:]),
                     "tool_write_at_most_once": True,
                     "reasoning_retry_semantics_preserved": reasoning_semantics_preserved,

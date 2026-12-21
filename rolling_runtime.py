@@ -486,6 +486,10 @@ def ensure(root: Path, base_runtime: Path, base: dict, models: dict, *, force: b
             fingerprint = generation_fingerprint(identity, models)
             old = value["generations"].get(value["current"])
             if not force and old and old["fingerprint"] == fingerprint and launcher.listener_pids(old["port"]) == {old["pid"]}:
+                # Even when no backend changes, a new client must launch
+                # against the same account and catalog used for its settings.
+                if before_publish is not None:
+                    before_publish()
                 drain(root, value)
                 return value
             generation = "g-" + secrets.token_hex(12)

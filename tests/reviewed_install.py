@@ -22,7 +22,8 @@ def verify(bundle: Path, *, extended: bool):
     with tempfile.TemporaryDirectory(prefix="harnesslift-check-", dir=os.environ.get("RUNNER_TEMP")) as temporary:
         directory = Path(temporary).resolve()
         env = isolated_environment(directory)
-        env.update(PYTHONPATH=str(SOURCE), CLAUDE_CODEX_TEST_BIN=os.environ["CLAUDE_CODEX_TEST_BIN"],
+        env.update(PYTHONPATH=str(SOURCE), RUNNER_TEMP=str(directory),
+                   CLAUDE_CODEX_TEST_BIN=os.environ["CLAUDE_CODEX_TEST_BIN"],
                    CLAUDE_CODEX_PYTHON_BIN=sys.executable, HARNESSLIFT_LIMIT_PROVIDER_UPDATES="1")
         root = directory / "private install"
         commands = root / "bin" if os.name == "nt" else directory / "commands"
@@ -83,6 +84,15 @@ def verify(bundle: Path, *, extended: bool):
         probe("probe_dynamic_toolsearch", "--hold-refresh", "--require-discovery", "--require-prefix",
               "--translator", proxy)
         probe("probe_parallel_stream", proxy, "--two-layer-eof-origin", origin)
+        if os.name == "nt":
+            # Exercise the system temporary path independently of RUNNER_TEMP.
+            # Both routes must explicitly approve only the owned target.
+            system_temp = env.copy()
+            system_temp.pop("RUNNER_TEMP")
+            subprocess.run([python, SOURCE / "tests/probe_claude_stream_safety.py",
+                            "--proxy-binary", proxy, "--codex-executor", "--file-output",
+                            "--case", "healthy", "--case", "denied_target", "--client-timeout", "90"],
+                           env=system_temp, cwd=SOURCE, stdin=subprocess.DEVNULL, timeout=240, check=True)
         for options in ([], ["--codex-origin-binary", origin, "--codex-managed-policy"]):
             probe("probe_claude_stream_safety", "--proxy-binary", proxy, "--codex-executor", "--file-output",
                   "--client-timeout", "90", *options, timeout=660)

@@ -35,7 +35,11 @@ class Endpoint(Origin):
         if self.headers.get("Authorization") != "Bearer " + key:
             self.send_error(401)
             return
-        models = [{"id": slug} for slug in (ASTRA, SOL)]
+        if self.path == "/v0/management/auth-files/models?name=fixture.json":
+            self.server.registration_reads += 1
+            if self.server.registration_reads == 2:
+                self.server.catalog = self.server.all_rows
+        models = [{"id": row["slug"]} for row in self.server.catalog]
         if self.path == "/v1/models":
             response = {"data": models}
         elif self.path == "/v1/models?client_version=cpa":
@@ -81,6 +85,8 @@ def exercise(parent: Path, bundle: Path, server: ThreadingHTTPServer):
     with temporary_codex_translator(binary, server.server_port, model=ASTRA, additional_models=(SOL,)) as (port, key, _):
         server.catalog = [row for row in rich_catalog(port, key)["models"] if row["slug"] in (ASTRA, SOL)]
     assert len(server.catalog) == 2
+    server.all_rows = server.catalog
+    server.registration_reads = 0
     runtime = root / "runtime"
     runtime_bundle.private_dir(runtime)
     session = runtime / "session-synthetic"
@@ -110,16 +116,22 @@ def exercise(parent: Path, bundle: Path, server: ThreadingHTTPServer):
             assert json.loads(invoke("account", "status").stdout)["status"] == "locally_active"
             listing = invoke("models").stdout
             assert b"persistent-advertised" in listing and b"ultra-advertised-base=xhigh" in listing
+            # The origin can add a row between initial discovery and backend
+            # publication. Exercise that exact sequence on the first launch.
+            server.catalog = [row for row in server.all_rows if row["slug"] == ASTRA]
             for flags, model, expected in (
                     (["--persistence"], ASTRA, None), (["--effort", "ultra"], SOL, "xhigh"),
                     (["--model", ASTRA, "--ultra"], ASTRA, "xhigh"),
                     (["--model", SOL, "--effort", "max"], SOL, "max"), (["--effort=persistent"], ASTRA, None)):
                 smoke.MODEL = model
                 cursor = len(Origin.requests)
+                reads = server.registration_reads
                 result = invoke(*flags, "--restricted", "--strict-mcp-config", "--mcp-config",
                                 '{"mcpServers":{}}', "--permission-mode", "dontAsk",
                                 "--output-format", "json", "-p", "synthetic-mode-prompt")
                 assert b"FIXTURE" in result.stdout
+                assert server.registration_reads - reads >= (4 if reads == 0 else 2)
+                assert len(server.catalog) == 2
                 matches = [(req, headers) for req, headers in zip(Origin.requests[cursor:], Origin.records[cursor:])
                            if "synthetic-mode-prompt" in json.dumps(req["input"])]
                 assert len(matches) == 1, "Expected one main turn"
@@ -157,7 +169,8 @@ def main():
         finally:
             server.shutdown()
             worker.join(timeout=5)
-    print(json.dumps({"synthetic_only": True, "installed_command_checks": 5, "refused_before_inference": 4}))
+    print(json.dumps({"synthetic_only": True, "installed_command_checks": 5,
+                      "catalog_expansion_before_inference": True, "refused_before_inference": 4}))
 
 
 if __name__ == "__main__":

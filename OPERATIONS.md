@@ -15,6 +15,25 @@ is a local Claude hook issue. Inspect only that command, back up settings
 and retain unrelated hooks. A nonblocking hook warning alone cannot explain
 a provider denial.
 
+## Model registration during startup
+
+A freshly started origin can refresh its registered models while the local
+backend is being prepared. A real isolated check observed one new eligible
+row with all preceding rows unchanged. The initial guard correctly stopped
+publication, but also prevented a first launch. [The launcher](launcher.py)
+now allows **one** fresh preparation before any inference for a strict
+addition. The same service, selected account, exact expanded catalog and
+previously resolved model must agree on recheck. Removed models, changed
+capabilities, repeated expansion and ordinary readiness errors remain fatal.
+Reuse of an existing backend also rechecks the catalog for a new launch.
+
+[Negative controls](tests/test_catalog_sync.py) cover identity, metadata,
+rollback and repeat changes. The [installed command probe](tests/probe_installed_modes.py)
+adds a model before publication. An isolated registration-only recheck with
+the subscription observed the refresh and reached a single client launch
+boundary. This handling does not retry inference or update an already open
+picker.
+
 ## Login recovery
 
 Linux support is opt-in with `harnesslift autostart enable` and requires
@@ -57,6 +76,16 @@ passed the standalone Windows gateway and monitor tests. Its isolated installer
 could not detect the architecture without the shell's processor variables.
 Windows builds now fall back to CPython's own x64 or ARM64 build tag if the
 machine name is empty. Unsupported build tags still fail closed.
+
+The [next check](https://github.com/Jcstack/harnesslift/actions/runs/50791327839)
+reached both installed Windows services and passed parallel tool controls.
+The nominally healthy single-write case then reported permission denials.
+The single-write fixture had used an unresolved temporary path while the
+parallel control used a canonical one. The fixture now resolves its root,
+records only fixed pre-hook decisions and checks both Windows temporary
+directory sources. It requires explicit approval of one owned target and
+explicit denial of a different one. No user permission settings are changed.
+This observation by itself cannot attribute all Windows denials to path aliases.
 
 ## Earlier operator evidence
 

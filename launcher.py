@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 
 from model_helper import model_helper_command, model_helper_environment
 
@@ -744,10 +744,8 @@ def bridge_start(route: str = "subscription") -> int:
         quota_recovery.ensure_watch(ROOT)
     if route == "subscription" and (ROOT / "runtime-selected.json").exists():
         import accounts
-        import rolling_runtime
         with accounts.switch_lock(ROOT, wait_seconds=30):
-            models, verify = managed_catalog(state)
-            managed = rolling_runtime.ensure(ROOT, runtime, state, models, before_publish=verify)
+            managed, _ = prepare_managed(runtime, state)
         print(f"Managed TLS endpoint is running on https://127.0.0.1:{managed['port']}")
         return 0
     label = "OpenAI API" if route == "api" else "Codex"
@@ -755,20 +753,60 @@ def bridge_start(route: str = "subscription") -> int:
     return 0
 
 
-def managed_catalog(state: dict):
+def managed_catalog(state: dict, expanded=None):
     """Call while holding the account lock; verify again before publication."""
     import accounts
     management = accounts.Management(ROOT)
     if management.state != state:
         raise RuntimeError("Account model owner changed; no catalog was published")
-    models = accounts.selected_catalog(ROOT, management)
+    owner, models = accounts.bound_catalog(ROOT, management)
+    if expanded is not None and (owner != expanded.owner or models != expanded.models):
+        raise RuntimeError("Account or catalog changed again during preparation. Retry the launch")
 
     def verify_before_publish():
         current = accounts.Management(ROOT)
-        if current.state != state or accounts.selected_catalog(ROOT, current) != models:
+        if current.state != state:
+            raise RuntimeError("Account model owner changed; no catalog was published")
+        try:
+            observed, latest = accounts.bound_catalog(ROOT, current)
+        except accounts.CatalogExpanded as change:
+            if owner != change.owner or not accounts.only_additions(models, change.models):
+                raise RuntimeError("Account or model settings changed during replacement") from None
+            raise
+        if observed != owner:
+            raise RuntimeError("Selected account changed during replacement")
+        if accounts.only_additions(models, latest):
+            raise accounts.CatalogExpanded(owner, latest)
+        if models != latest:
             raise RuntimeError("Account model catalog changed during replacement")
 
     return models, verify_before_publish
+
+
+class PreparedCatalogMismatch(RuntimeError):
+    """A helper result does not describe the verified catalog snapshot."""
+
+
+def prepare_managed(runtime: Path, state: dict, prepare=None, *, force: bool = False):
+    """Hold the account lock in the caller. Only a pre-admission expansion can retry."""
+    import accounts
+    import rolling_runtime
+    expanded = None
+    for _ in range(2):
+        try:
+            models, verify = managed_catalog(state) if expanded is None else managed_catalog(state, expanded)
+            try:
+                prepared = prepare(models) if prepare is not None else None
+            except PreparedCatalogMismatch:
+                # A fresh helper may already see an entry missing from the
+                # initial registration. Only a verified expansion is retriable.
+                verify()
+                raise
+            managed = rolling_runtime.ensure(ROOT, runtime, state, models, force=force, before_publish=verify)
+            return managed, prepared
+        except accounts.CatalogExpanded as change:
+            expanded = change
+    raise RuntimeError("The model catalog kept changing. Retry the launch after registration settles")
 
 
 def verify_prepared_model_settings(catalog_json: str, settings: Path, models: dict) -> None:
@@ -785,7 +823,7 @@ def verify_prepared_model_settings(catalog_json: str, settings: Path, models: di
         expected_windows = {name: spec["context_window"] for name, spec in models.items()}
         expected_compact = {name: spec["auto_compact_window"] for name, spec in models.items()}
         if windows != expected_windows or compact != expected_compact:
-            raise ValueError("Changed model settings")
+            raise PreparedCatalogMismatch("Model catalog or compact window changed during session preparation; retry the launch")
     except (KeyError, OSError, ValueError, TypeError):
         raise RuntimeError("Model catalog or compact window changed during session preparation; retry the launch") from None
 
@@ -997,28 +1035,40 @@ def run_session(mode: str, selected: str, claude_args: list[str], claude: str,
         import rolling_runtime
     if reasoning and not managed_enabled:
         raise RuntimeError("The reviewed runtime is no longer selected")
-    lock = accounts.switch_lock(ROOT, wait_seconds=30) if managed_enabled or reasoning else nullcontext()
-    with lock:
-        model_info = helper_output("prepare", selected, environment=environment).split("\t")
+    resolved = None
+
+    def prepare(models):
+        nonlocal resolved
+        model_info = helper_output("prepare", resolved or selected, environment=environment).split("\t")
         if len(model_info) != 5:
             raise RuntimeError("Model helper returned an invalid result")
         model, context, compact, settings, catalog_json = model_info
+        if resolved is not None and model != resolved:
+            raise RuntimeError("The selected model changed during launch")
+        resolved = model
         if managed_enabled:
-            models, verify = managed_catalog(state)
             verify_prepared_model_settings(catalog_json, Path(settings), models)
+        composed, effort_args = custom_settings, []
         if reasoning:
             if resume_without_model:
                 raise ValueError("Specify --model when resuming a session without a known model in a reasoning mode")
             if not isinstance(models, dict) or not isinstance(models.get(model), dict):
                 raise RuntimeError("The selected model is missing from the verified catalog")
-            custom_settings, effort_args = reasoning_modes.mode_settings(reasoning, model, models[model], custom_settings)
-            claude_args = [*effort_args, *claude_args]
-        if custom_settings is not None:
+            composed, effort_args = reasoning_modes.mode_settings(reasoning, model, models[model], custom_settings)
+        if composed is not None:
             # Reject structural or window conflicts before any managed handoff
             # or copying a key into a per-launch settings file.
-            compose_launch_settings(json.loads(Path(settings).read_text()), custom_settings)
-        if managed_enabled:
-            managed = rolling_runtime.ensure(ROOT, runtime, state, models, before_publish=verify)
+            compose_launch_settings(json.loads(Path(settings).read_text()), composed)
+        return model_info, composed, effort_args
+
+    if managed_enabled:
+        with accounts.switch_lock(ROOT, wait_seconds=30):
+            managed, prepared = prepare_managed(runtime, state, prepare)
+    else:
+        prepared = prepare(None)
+    model_info, custom_settings, effort_args = prepared
+    model, context, compact, settings, catalog_json = model_info
+    claude_args = [*effort_args, *claude_args]
     if route == "subscription":
         import autostart
         with autostart.operation_lock(ROOT): autostart.unpause(ROOT)
@@ -1230,9 +1280,7 @@ def main() -> int:
                         raise
             try:
                 runtime, state, _ = ensure_service(route=route)
-                models, verify = managed_catalog(state)
-                managed = rolling_runtime.ensure(ROOT, runtime, state, models, force=mode == "bridge-reload",
-                                                 before_publish=verify)
+                managed, _ = prepare_managed(runtime, state, force=mode == "bridge-reload")
             except BaseException:
                 if mode in ("bridge-upgrade", "bridge-rollback"):
                     with service_lock():

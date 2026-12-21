@@ -71,6 +71,14 @@ Do not weaken tool permissions just to enable Ultra.
 
 ## Checks and troubleshooting
 
+Two short, isolated subscription requests on 2026-12-21 through the reviewed
+TLS endpoint returned their exact synthetic markers and ended normally.
+The Persistent request used GPT-6.3 Astra. The Ultra request used GPT-6.2 Sol
+at its advertised base with a non-executing Agent definition. These were
+Messages requests. The native Claude launch and tool configuration were
+tested separately with synthetic inference. No long-running task, real
+delegation, throughput or cost comparison was performed.
+
 - Select one mode per launch. Remove a second `--effort`, conflicting custom
   `effortLevel`, `ultracode` or `CLAUDE_CODE_EFFORT_LEVEL` setting. Preserve
   gateway hints. The separate Project API and stock-only installations reject
@@ -90,6 +98,8 @@ Do not weaken tool permissions just to enable Ultra.
   check](tests/probe_installed_modes.py). It creates a temporary installation,
   generates the settings through the installed helper and checks five launches
   and four rejected combinations with an owned, synthetic account registry.
+  It also adds a catalog row between discovery and publication, then checks
+  the first launch and subsequent backend reuse.
 - A catalog row proves local registration only. If the bridge reports a rejected
   Codex login, use the [same-account recovery procedure](ACCOUNTS.md#renew-the-current-login).
   Claude's own login screen manages a different credential.

@@ -26,6 +26,79 @@ SPEC = {"context_window": 872000, "input_modalities": ["text"], "supports_search
 
 
 class CatalogSyncTests(unittest.TestCase):
+    def test_expansion_reprepares_only_once_before_publication(self):
+        state = {"pid": 123}
+        owner = ("first.json", "first")
+        base = {MODEL: SPEC}
+        more = {**base, "gpt-6.2-sol": SPEC}
+        manager = SimpleNamespace(state=state)
+        for stage in ("discovery", "settings", "publication"):
+            with self.subTest(stage=stage):
+                attempts, published = [], []
+
+                def prepare(models):
+                    attempts.append(models)
+                    if stage == "settings" and models == base:
+                        raise launcher.PreparedCatalogMismatch("helper saw the extra row")
+                    return len(models)
+
+                def ensure(root, runtime, observed, models, *, force, before_publish):
+                    self.assertEqual(observed, state)
+                    self.assertTrue(force)
+                    before_publish()
+                    published.append(models)
+                    return {"ready": True}
+
+                sequence = ([(owner, base), (owner, more)] if stage != "discovery" else
+                            [accounts.CatalogExpanded(owner, more)])
+                sequence += [(owner, more), (owner, more)]
+                with patch.object(accounts, "Management", return_value=manager), \
+                        patch.object(accounts, "bound_catalog", side_effect=sequence), \
+                        patch.object(rolling_runtime, "ensure", side_effect=ensure), \
+                        patch.object(launcher, "execute_client") as execute:
+                    self.assertEqual(launcher.prepare_managed(Path("fixture"), state, prepare, force=True),
+                                     ({"ready": True}, 2))
+                self.assertEqual(published, [more])
+                self.assertEqual(attempts, [more] if stage == "discovery" else [base, more])
+                execute.assert_not_called()
+
+    def test_catalog_retry_rejects_changed_owners_capabilities_and_unstable_rows(self):
+        state = {"pid": 123}
+        owner = ("first.json", "first")
+        other = ("first.json", "different-person")
+        base = {MODEL: SPEC}
+        more = {**base, "gpt-6.2-sol": SPEC}
+        again = {**more, "gpt-6.3-astra": SPEC}
+        changed = {**more, MODEL: {**SPEC, "input_modalities": ["image", "text"]}}
+        for reason, observations, maximum in (
+                ("same name, different person", [(other, more)], 1),
+                ("changed row with new model", [(owner, changed)], 1),
+                ("removal", [(owner, {})], 1),
+                ("new owner during retry", [(owner, more), (other, more)], 1),
+                ("new row withdrawn", [(owner, more), (owner, base)], 1),
+                ("more than one refresh", [(owner, more), (owner, more), (owner, again)], 2),
+                ("mismatched helper", [accounts.CatalogExpanded(other, more)], 1)):
+            with self.subTest(reason=reason), \
+                    patch.object(accounts, "Management", return_value=SimpleNamespace(state=state)), \
+                    patch.object(accounts, "bound_catalog", side_effect=[(owner, base), *observations]), \
+                    patch.object(rolling_runtime, "ensure", side_effect=lambda *a, **kw: kw["before_publish"]()) as ensure, \
+                    self.assertRaises(RuntimeError):
+                launcher.prepare_managed(Path("fixture"), state)
+            self.assertEqual(ensure.call_count, maximum)
+        with patch.object(accounts, "Management", side_effect=[SimpleNamespace(state=state),
+                                                              SimpleNamespace(state={"pid": 124})]), \
+                patch.object(accounts, "bound_catalog", return_value=(owner, base)), \
+                patch.object(rolling_runtime, "ensure", side_effect=lambda *a, **kw: kw["before_publish"]()), \
+                self.assertRaisesRegex(RuntimeError, "owner changed"):
+            launcher.prepare_managed(Path("fixture"), state)
+
+    def test_ordinary_preflight_errors_are_not_retried(self):
+        with patch.object(launcher, "managed_catalog", return_value=({MODEL: SPEC}, lambda: None)), \
+                patch.object(rolling_runtime, "ensure", side_effect=RuntimeError("readiness failure")) as ensure, \
+                self.assertRaisesRegex(RuntimeError, "readiness failure"):
+            launcher.prepare_managed(Path("fixture"), {})
+        ensure.assert_called_once()
+
     def test_compact_drift_stops_launch_before_backend_publication(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

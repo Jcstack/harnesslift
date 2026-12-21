@@ -15,6 +15,9 @@ HarnessLift versions describe this wrapper and documentation, independently of t
 - Recognize a rejected Codex login separately from transient 503 errors,
   provide same-owner renewal, serialize managed account transitions, and
   summarize stream failures without raw log data.
+- Rebuild launch settings once if a cold origin adds models before
+  publication. Recheck the service, registered owner and chosen model.
+  Keep all model requests outside the preparation retry.
 - Validate a bounded strict-tool subset, preserve deferred tool identity and
   retry advice, and block unsafe calls. Partial tool effects are never a
   reason to start an autonomous bridge retry.
