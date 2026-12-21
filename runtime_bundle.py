@@ -9,11 +9,24 @@ import os
 from pathlib import Path
 import platform
 import secrets
+import sys
 
 
 SOURCE = Path(__file__).resolve().parent
-UPSTREAM = "9717e325ba6ab2c7483ea93ccb5f2047eb2e7dd5"
-PATCHES = ("12d97cf-inline-tools-backport.patch", "12d97cf-deferred-tools.patch", "web-search-replay.patch", "loopback-tls.patch", "url-citations.patch", "native-compaction-v2.patch", "incomplete-tool-guard.patch", "effort-downgrade-guard.patch", "midconversation-effort.patch", "forwarded-incomplete-stream-candidate.patch", "codex-stream-observation-candidate.patch", "claude-error-compat.patch", "codex-http-observation.patch", "empty-text-boundary.patch", "codex-upstream-link-candidate.patch")
+LEGACY_UPSTREAM = "9717e325ba6ab2c7483ea93ccb5f2047eb2e7dd5"
+LEGACY_PATCHES = ("12d97cf-inline-tools-backport.patch", "12d97cf-deferred-tools.patch", "web-search-replay.patch", "loopback-tls.patch", "url-citations.patch", "native-compaction-v2.patch", "incomplete-tool-guard.patch", "effort-downgrade-guard.patch", "midconversation-effort.patch", "forwarded-incomplete-stream-candidate.patch", "codex-stream-observation-candidate.patch", "claude-error-compat.patch", "codex-http-observation.patch", "empty-text-boundary.patch", "codex-upstream-link-candidate.patch")
+
+
+ORIGIN_VERSION = "8.1.33"
+UPSTREAM = "eaa493953b0e41801e6db03d7deda2367e3f0bab"
+PATCHES = ("v8.1.33-messages.patch", "v8.1.33-executor.patch",
+           "v8.1.33-handlers.patch", "v8.1.33-modes.patch")
+
+
+def supports_modes(source: dict) -> bool:
+    return (isinstance(source, dict) and source.get("upstream") == UPSTREAM
+            and isinstance(source.get("files"), dict)
+            and all("upstream/patches/" + name in source["files"] for name in PATCHES))
 
 
 def canonical(value: dict) -> bytes:
@@ -50,12 +63,20 @@ def target() -> str:
     return system + "-" + arch
 
 
+def controller_bytes(root: Path, name: str) -> bytes:
+    """Read generation-specific data when running inside an installed entry."""
+    loader = sys.modules.get("_harnesslift_controller")
+    if loader is not None and Path(loader.__file__).resolve().parent == root.resolve():
+        return loader.installed_bytes(root, name)
+    return (root / name).read_bytes()
+
+
 def source_lock() -> dict:
     saved = SOURCE / "runtime-source-lock.json"
-    if saved.exists():
-        return json.loads(saved.read_text())
+    if saved.exists() or "_harnesslift_controller" in sys.modules:
+        return json.loads(controller_bytes(SOURCE, saved.name))
     files = [SOURCE / "upstream" / "patches" / name for name in PATCHES]
-    files += [SOURCE / "gateway" / name for name in ("go.mod", "main.go", "tls.go", "process_identity.go",
+    files += [SOURCE / "gateway" / name for name in ("go.mod", "main.go", "tls.go", "admission.go", "process_identity.go",
               "process_identity_darwin.go", "process_identity_darwin_nocgo.go", "process_identity_linux.go",
               "process_identity_windows.go", "process_identity_other.go")]
     return {"upstream": UPSTREAM, "files": {str(path.relative_to(SOURCE)).replace(os.sep, "/"): file_hash(path) for path in files}}

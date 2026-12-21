@@ -1,6 +1,7 @@
 # Auto mode on Codex-backed routes
 
-HarnessLift defaults `CLAUDE_CODE_AUTO_MODE_SERVER=0` for new subscription and
+Until **2027-02-16 18:00 UTC**, HarnessLift defaults
+`CLAUDE_CODE_AUTO_MODE_SERVER=0` for new subscription and
 Project API launches. Claude Code keeps its own action classifier and permission
 rules. An explicit operator value is preserved. No permission mode is changed.
 
@@ -9,8 +10,11 @@ requires Anthropic's `safeguards` request field and matching beta header, plus
 real `safeguard_results` in responses, for server review. This Codex/Responses
 adapter has no verified equivalent. It does not fabricate results or free-service
 eligibility. Claude documents client review as the supported configuration for
-such gateways. The setting is temporary upstream and must be rechecked when
-updating the locked client.
+such gateways. The [announced client-review cutoff](https://code.claude.com/docs/en/auto-mode-classifier-billing)
+is enforced at launch. Starting at that time, the wrapper stops adding the
+default and warns that actions needing server review may prompt or be denied.
+An explicit policy still wins. No server approval is synthesized. The current
+fixture also tests the missing-review case with no file effect.
 
 If an existing session is waiting at the classifier-charge notice, Enter keeps
 the session in auto mode with client review. Esc or Ctrl-C cancels the held

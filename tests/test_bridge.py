@@ -188,11 +188,14 @@ class BridgeTests(unittest.TestCase):
                 launcher.verify_prepared_model_settings(windows, Path(settings), bridge_models.catalog_snapshot(changed))
 
     def test_codex_routes_keep_native_auto_classifier_and_explicit_operator_choice(self) -> None:
+        from datetime import datetime, timezone
+        import reasoning_modes
         for route in ("subscription", "api"):
             with self.subTest(route=route), patch.dict(os.environ,
                     {"CLAUDE_CODE_AUTO_MODE_MODEL": "gpt-6.1-sol"}, clear=True):
                 environment = launcher.claude_environment(12345, "mock-local-key", "gpt-6-astra", route)
-                self.assertEqual(environment["CLAUDE_CODE_AUTO_MODE_SERVER"], "0")
+                self.assertEqual(environment.get("CLAUDE_CODE_AUTO_MODE_SERVER"),
+                                 "0" if datetime.now(timezone.utc) < reasoning_modes.AUTO_CUTOFF else None)
                 self.assertEqual(environment["CLAUDE_CODE_AUTO_MODE_MODEL"], "gpt-6.1-sol")
                 self.assertNotIn("CLAUDE_CODE_AUTO_MODE_SERVER", os.environ)
             for explicit in ("0", "1"):
@@ -416,11 +419,12 @@ Model ID: `gpt-6.1-sol`
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "existing"
             root.mkdir(mode=0o755)
+            original_mode = root.stat().st_mode & 0o777
             (root / "user-file").write_text("keep")
             with self.assertRaisesRegex(RuntimeError, "unrelated nonempty directory"):
                 install.install_root(root)
             if platform.system() != "Windows":
-                self.assertEqual(root.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(root.stat().st_mode & 0o777, original_mode)
             self.assertEqual((root / "user-file").read_text(), "keep")
 
     def test_installer_checks_command_conflict_before_installation_writes(self) -> None:

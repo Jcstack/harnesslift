@@ -15,8 +15,7 @@ import tempfile
 import threading
 
 from claude_fixture import isolated_environment
-from live_support import temporary_translator
-from probe_effort_roundtrip import Handler, LEVELS, interactive
+from probe_effort_roundtrip import Handler, LEVELS, classified_translator, interactive
 
 
 def main():
@@ -44,12 +43,13 @@ def main():
         thread.start()
         env = isolated_environment(root)
         env.update(CLAUDE_CONFIG_DIR=str(config), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+                   CLAUDE_CODE_GATEWAY_HINT_HEADERS="1",
                    DISABLE_TELEMETRY="1", ANTHROPIC_DEFAULT_SONNET_MODEL_SUPPORTED_CAPABILITIES="effort,thinking")
         spec = {"context_window": 500000, "supports_search_tool": True, "input_modalities": ["text"],
                 "supported_reasoning_levels": [{"effort": value} for value in LEVELS]}
         upstream = {"state": {"port": server.server_port}, "key": "synthetic-local-upstream", "models": {model: spec}}
         try:
-            with temporary_translator(binary, upstream, model) as (port, key):
+            with classified_translator(binary, upstream, model, server) as (port, key):
                 env.update(ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}", ANTHROPIC_AUTH_TOKEN=key,
                            ANTHROPIC_DEFAULT_SONNET_MODEL=model)
                 observations = interactive(claude, settings, work, config, env, server, model)

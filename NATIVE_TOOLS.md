@@ -1,5 +1,12 @@
 # Native capabilities in the Claude harness
 
+**2026-12-21** — The optional lock now selects MCP 2.4.0, Pillow 13.0.0,
+pypdf 7.4.2 and websockets 17.4. A locked client is tested with disposable
+servers and synthetic content. Keep real image generation, media,
+selected-window actions and browser access separately authorized. The
+[toolset guard](tests/probe_toolset_http.py) rejects unsupported typed
+toolsets before inference. Existing MCP tools remain independently usable.
+
 Checked 2026-10-31. This optional pack adds ordinary MCP tools. Claude Code owns
 discovery, approvals, hooks and conversation; no Codex agent is started. Requests
 use the already running managed TLS subscription endpoint. The tools never read

@@ -1,5 +1,32 @@
 # Security
 
+## Changes in the 2026-12-21 source profile
+
+A fresh build downloads a digest-pinned source archive and, only when needed,
+a verified Go compiler. Go modules use the public Go proxy, the pinned
+module files and module verification. The [build environment](build_runtime.py)
+excludes model credentials, user Go flags and Git credential helpers.
+It retains the OS home, tool paths, network proxy and CA settings needed
+for a local build. It is not a sandbox against same-user code. A local
+bundle must come from a trusted build. Source and binary hashes alone
+cannot authenticate its producer.
+
+The optional wheel set uses exact hashes and binary wheels only. MCP handles
+tool transport, Pillow handles images, pypdf parses local PDF content and
+websockets handles optional media transport. The [lock audit](tests/audit_capability_lock.py)
+checks public package names and versions against OSV. No matches were
+reported for the 33 reviewed entries in this scan. Future advisories,
+malformed inputs and plugin behavior need continued review. The runtime
+controller and strict tool validator add no independent package dependency.
+
+Controller generations, login receipts, credential checkpoints, quota ledgers
+and mode scopes stay private. Use [same-owner renewal](ACCOUNTS.md#renew-the-current-login)
+and [explicit proxy enrollment](QUOTA_RECOVERY.md#explicit-automatic-usage-proxy).
+The private user account remains the trust boundary. A valid selector cannot
+protect a loader or executable that the same user has replaced.
+
+## Earlier security work
+
 Never commit or publish OAuth JSON, access or refresh tokens, API keys, `config.yaml`, `proxy.sha256`, proxy binaries, logs, Claude transcripts, model caches, or files from an installed runtime directory. This repository can be public; Git history must never contain credentials.
 
 Upstream forced error logs can contain full request bodies even when ordinary

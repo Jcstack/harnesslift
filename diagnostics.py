@@ -289,6 +289,111 @@ def stream_observation(line: str) -> dict | None:
             "output_text_state": text_state}
 
 
+def rejected_login(line: str) -> bool:
+    """Recognize a bounded Codex login rejection, independent of a 503 alone."""
+    lower = line.lower()
+    return ("the codex bridge login needs renewal" in lower or (
+        "auth_unavailable: no auth available" in lower and "provider=codex" in lower
+        and "last upstream error: unauthorized:" in lower
+        and any(token in lower for token in ("please log in again", "refresh_token_reused", "token_invalidated"))))
+
+
+def classify_termination(event: dict) -> str:
+    """Classify a single decoder observation without attributing its cause."""
+    if event["outcome"] == "completion_event":
+        return "completed"
+    if event["read_error"] == "cancelled":
+        return "cancelled"
+    if event["read_error"] == "timeout":
+        return "read_timeout"
+    if event["failure_kind"] == "reported_incomplete":
+        return "upstream_reported_disconnect"
+    if event["outcome"] == "terminal_event":
+        return "upstream_terminal_error"
+    if event["outcome"] == "incomplete_event":
+        return "incomplete_event"
+    if event["outcome"] == "eof" or event["read_error"] == "unexpected_eof":
+        return "missing_terminal"
+    return "other"
+
+
+def incident_summary(report: dict) -> dict:
+    """Return only aggregate signals, with no dates, identifiers or raw fields."""
+    def count(value):
+        return value if type(value) is int and value >= 0 else 0
+
+    def layer(logs):
+        http, transports, outcomes, states = Counter(), Counter(), Counter(), Counter()
+        read_gap = {k: Counter() for k in ("completed", "other_endings")}
+        omitted = sentinels = noncompletion_200 = login_rejections = 0
+        for log in logs:
+            login_rejections += count(log.get("codex_login_rejection_mentions"))
+            for status, n in log.get("completed_http_statuses", {}).items():
+                if isinstance(status, str) and re.fullmatch("[1-5][0-9][0-9]", status):
+                    http[status] += count(n)
+            for k, n in log.get("transport_error_mentions", {}).items():
+                if k in ERRORS:
+                    transports[k] += count(n)
+            sentinels += sum(count(row.get("mentions")) for row in log.get("stream_failure_mentions", {}).values())
+            stream = log.get("stream_termination_observations", {})
+            for k, n in stream.get("termination_classes", {}).items():
+                if k in ("completed", "cancelled", "read_timeout", "upstream_reported_disconnect",
+                         "upstream_terminal_error", "incomplete_event", "missing_terminal", "other"):
+                    outcomes[k] += count(n)
+            for k, n in stream.get("noncompletion_text_states", {}).items():
+                if k in ("none", "empty_only", "nonempty", "unknown"):
+                    states[k] += count(n)
+            for outcome, counts in stream.get("outcome_mentions", {}).items():
+                target = read_gap["completed" if outcome == "completion_event" else "other_endings"]
+                buckets = stream.get("max_read_gap_buckets_by_outcome", {}).get(outcome, {})
+                short = sum(count(buckets.get(k)) for k in ("under_1s", "1_to_under_10s", "10_to_under_30s"))
+                long = sum(count(buckets.get(k)) for k in ("30_to_under_60s", "60s_or_more"))
+                target.update({"under_30s": short, "at_least_30s": long, "unknown": max(0, count(counts) - short - long)})
+            noncompletion_200 += sum(1 for row in stream.get("recent_noncompletion", [])
+                                     if row.get("same_log_match") == "unique" and row.get("http_status") == 200)
+            omitted += count(stream.get("noncompletion_omitted_at_limit"))
+        return {"logs_with_evidence": len(logs), "http": dict(http), "transport_mentions": dict(transports),
+                "codex_login_rejection_mentions": login_rejections,
+                "stream_failure_mentions": sentinels, "observed_endings": dict(outcomes),
+                "noncompletion_text": dict(states), "max_read_gap": {k: dict(v) for k, v in read_gap.items()},
+                "recent_noncompletion_unique_http_200": noncompletion_200, "noncompletion_details_omitted": omitted,
+                "oversized_lines": sum(count(log.get("coverage", {}).get("oversized_lines")) for log in logs)}
+
+    def sessions(rows):
+        return {"logs": len(rows), "api_error_records": sum(count(row.get("api_error_records")) for row in rows),
+                "codex_login_rejection_mentions": sum(count(row.get("api_error_category_mentions", {}).get(
+                    "codex_login_rejected")) for row in rows),
+                "compactions": sum(count(row.get("compaction_count")) for row in rows),
+                "tool_errors": sum(count(n) for row in rows for n in row.get("tool_error_results", {}).values()),
+                "unpaired_results": sum(count(row.get("unpaired_tool_results")) for row in rows),
+                "incomplete_scans": sum(row.get("coverage", {}).get("read_failed") is True for row in rows)}
+
+    origin = report.get("proxy")
+    managed = report.get("managed", {})
+    backends = managed.get("backends", [])
+    result = {"read_only": True, "origin": layer([origin]) if isinstance(origin, dict) else None,
+              "managed": layer(backends) if managed.get("recorded") else None,
+              "managed_current": layer([row for row in backends if row.get("current")]) if managed.get("recorded") else None,
+              "limits": ["The current managed generation is included in managed totals.",
+                         "Layers can observe the same request. Do not add their counts.",
+                         "An HTTP status does not establish stream completion or tool effects.",
+                         "Read gaps include downstream work. Missing observations and buffered replies have unknown gaps.",
+                         "Local records cannot identify a failed network hop, prove provider silence or authorize a replay."]}
+    audit = report.get("session_audit")
+    if audit is not None:
+        groups = audit.get("sessions", [])
+        result["main"] = sessions([group["main"] for group in groups])
+        result["children"] = sessions([child for group in groups for child in group["children"]])
+        result["child_logs_omitted"] = sum(count(group.get("child_logs_omitted_at_limit")) for group in groups)
+        result["unsafe_paths_skipped"] = count(audit.get("unsafe_paths_skipped")) + sum(
+            count(group.get("unsafe_child_paths_skipped")) for group in groups)
+        cache = audit.get("combined_cache_usage", {})
+        result["deduplicated_usage"] = {key: cache.get(key) for key in ("responses_with_usage", "reported_total_input_tokens",
+            "cache_read_input_tokens", "cache_creation_input_tokens", "omitted_usage_records_at_limit",
+            "usage_records_without_valid_identity") if type(cache.get(key)) is int}
+    return result
+
+
 def proxy_summary(path: Path, since: datetime) -> dict:
     http_phases = _HTTPPhaseSummary()
     counts, errors = Counter(), Counter()
@@ -304,6 +409,8 @@ def proxy_summary(path: Path, since: datetime) -> dict:
     stream_observation_outcomes, recent_stream_observations = Counter(), deque(maxlen=12)
     recent_stream_noncompletion = deque(maxlen=12)
     stream_read_gaps = {}
+    login_rejections = 0
+    endings, text_states = Counter(), Counter()
     latencies, slow, failed = [], [], []
     coverage = {}
     for line in lines(path, coverage):
@@ -328,9 +435,13 @@ def proxy_summary(path: Path, since: datetime) -> dict:
                                  "seconds": round(seconds, 3), "endpoint": endpoint})
         else:
             lower = line.lower()
+            login_rejections += int(rejected_login(lower))
             observation = stream_observation(line)
             if observation is not None:
                 stream_observation_outcomes[observation["outcome"]] += 1
+                endings[classify_termination(observation)] += 1
+                if observation["outcome"] != "completion_event":
+                    text_states[observation["output_text_state"] or "unknown"] += 1
                 gap = observation["max_read_gap_ms"]
                 if gap is not None:
                     bucket = next((label for bound, label in (
@@ -441,6 +552,7 @@ def proxy_summary(path: Path, since: datetime) -> dict:
             "http_seconds": round(rows[0]["seconds"], 3) if unique and rows[0]["seconds"] is not None else None})
     ordered = sorted(latencies)
     return {"completed_http_statuses": dict(counts), "transport_error_mentions": dict(errors),
+            "codex_login_rejection_mentions": login_rejections,
             "http_request_phases": http_phases.report(),
             "background_event_mentions": {category: {"mentions": count, "last_at": background_last[category].isoformat()}
                                           for category, count in background_events.items()},
@@ -457,6 +569,8 @@ def proxy_summary(path: Path, since: datetime) -> dict:
                 "last_at": shape_last[category]} for category, count in shapes.items()},
             "recent_stream_failure_http": observations,
             "stream_termination_observations": {"outcome_mentions": dict(stream_observation_outcomes),
+                                                 "termination_classes": dict(endings),
+                                                 "noncompletion_text_states": dict(text_states),
                                                  "max_read_gap_buckets_by_outcome": {
                                                      outcome: dict(buckets) for outcome, buckets in stream_read_gaps.items()},
                                                  "recent": stream_observations[:len(recent_stream_observations)],
@@ -645,6 +759,7 @@ def collect(root: Path, route: str, claude_roots: list[Path], since: datetime,
                     # Oversized lines also limit what can be concluded, even if
                     # no recognizable in-window records were seen.
                     if (any(summary[key] for key in ("completed_http_statuses", "transport_error_mentions", "background_event_mentions",
+                                                     "codex_login_rejection_mentions",
                                                      "upstream_preconnection_failures", "stream_failure_mentions"))
                             or summary["stream_termination_observations"]["outcome_mentions"]
                             or summary["http_request_phases"]["phase_outcome_mentions"]
@@ -693,6 +808,7 @@ def main(arguments: list[str] | None = None, *, root: Path | None = None,
     window = parser.add_mutually_exclusive_group()
     window.add_argument("--hours", type=float)
     window.add_argument("--lifetime", action="store_true", help="Inspect the full available session history")
+    parser.add_argument("--summary", action="store_true", help="Print aggregate evidence without dates or identifiers")
     parser.add_argument("--include-children", action="store_true", help="Include bounded child-session metadata")
     args = parser.parse_args(arguments)
     if args.hours is not None and (not math.isfinite(args.hours) or not 0 < args.hours <= 168):
@@ -702,7 +818,7 @@ def main(arguments: list[str] | None = None, *, root: Path | None = None,
     configured = os.environ.get("CLAUDE_CONFIG_DIR")
     roots = [Path(value) for value in configured.split(os.pathsep) if value] if configured else [Path.home() / ".claude"]
     since = None if args.lifetime else datetime.now(timezone.utc) - timedelta(hours=args.hours or 2)
-    detailed = args.lifetime or args.include_children or args.tracked
+    detailed = args.summary or args.lifetime or args.include_children or args.tracked
     root = args.root.expanduser()
     report = collect(root, route, roots, since or datetime.min.replace(tzinfo=timezone.utc),
                      args.session, include_sessions=not detailed)
@@ -715,7 +831,7 @@ def main(arguments: list[str] | None = None, *, root: Path | None = None,
         except (OSError, RuntimeError, ValueError):
             print(json.dumps({"read_only": True, "error": "Session audit unavailable; raw state withheld"}))
             return 1
-    print(json.dumps(report, indent=2, ensure_ascii=True))
+    print(json.dumps(incident_summary(report) if args.summary else report, indent=2, ensure_ascii=True))
     return 0
 
 

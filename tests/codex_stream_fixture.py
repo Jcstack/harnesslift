@@ -27,11 +27,11 @@ def temporary_codex_translator(binary: Path, upstream_port: int, *, upstream_pre
     if (type(upstream_port) is not int or not 1 <= upstream_port <= 65535 or not binary.is_file()
             or upstream_prefix not in ("", "/v1") or upstream_key not in ("fixture-upstream", "fixture-local", "a" * 64)
             or local_key not in ("fixture-local", "a" * 64) or type(managed_policy) is not bool
-            or model not in ("gpt-6.1-sol", "gpt-6-astra")
+            or model not in ("gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra")
             or type(request_retries) is not int or not 0 <= request_retries <= 3
             or (request_retries != 0 and not managed_policy) or type(second_credential) is not bool
             or type(additional_models) is not tuple
-            or any(type(name) is not str or name not in ("gpt-6.1-sol", "gpt-6-astra")
+            or any(type(name) is not str or name not in ("gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra")
                    for name in additional_models)
             or len(set((model, *additional_models))) != 1 + len(additional_models)):
         raise ValueError("Invalid synthetic translator fixture")

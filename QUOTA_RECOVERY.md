@@ -11,6 +11,42 @@ Its upstream is still authenticated and restricted to the private origin route;
 actual provider 429 responses and retry hints are preserved. Direct project-key
 profiles retain their own normal cooldown protection.
 
+## Explicit automatic usage proxy
+
+Automatic usage checks stay direct unless the operator enrolls a trusted
+loopback HTTP CONNECT proxy. Manual `quota recover --usage-proxy-port PORT`
+remains a one-time choice. It does not enroll a proxy.
+
+```text
+harnesslift quota proxy-enable --usage-proxy-port PORT --peer-sha256 HEX_DIGEST
+harnesslift quota proxy-status
+harnesslift quota proxy-disable
+```
+
+Supply a lowercase SHA-256 digest of the usage endpoint's leaf certificate
+in DER form from an independent trusted source. Never learn a trust pin
+from the connection being evaluated. A pin is an additional constraint on
+normal certificate and hostname verification. A proxy restart, changed
+listener identity, certificate rotation or an invalid policy blocks that
+automatic route. Review and re-enroll deliberately. Redirects, inherited
+proxy selection, automatic direct fallback and forwarding management
+credentials are disallowed. A configured status confirms local policy
+only. [TLS controls](tests/test_quota_manual_proxy.py) exercise synthetic
+certificates and endpoints. There is no implicit enrollment at startup.
+
+## Cooperative monitor upgrade
+
+With compatible versioned controllers, run `harnesslift quota status` and
+then `harnesslift quota handoff` to request a transition. A recent,
+cooperative incumbent finishes admitted work, starts a verified replacement
+and transfers ownership through the monitor lock. A one-use acknowledgment
+distinguishes successful acquisition from a proposal. The private reservation
+ledger stays in place. A timeout needs a status check before retrying.
+An old monitor without this protocol remains in place. No PID is signaled.
+[The synthetic handoff](tests/test_quota_transition.py) covers a busy query,
+a changed generation and refusal of an unverified successor. Real account
+and login behavior still needs separate validation.
+
 ## Automatic reconciliation
 
 Subscription launches and `bridge start`/`bridge reload` ensure one private
@@ -82,7 +118,7 @@ Workspace proxy settings and API keys are not inherited by the helper. It uses
 the existing origin refresh owner; no second refresh owner is created. The
 ordinary `usage` and `diagnostics` commands remain read-only.
 
-The automatic monitor and the default on-demand command request the fixed usage
+Without explicit enrollment, the automatic monitor and the default on-demand command request the fixed usage
 endpoint over direct, certificate-verified HTTPS; they do not use an environment
 or system HTTP proxy and do not follow redirects. Transparent operating-system
 or network routing is outside this application's control. If the origin can

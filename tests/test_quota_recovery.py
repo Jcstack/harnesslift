@@ -48,7 +48,9 @@ class QuotaRecoveryTests(unittest.TestCase):
                 raise local_error
             return {"files": [entry]} if url.endswith("credentials") else {"status": "ok"}
 
-        def proxy_usage(port, token, account):
+        def proxy_usage(port, token, account, *, policy=None):
+            if attempts is not None:
+                self.assertEqual(policy["port"], port)
             requests.append(("synthetic-proxy-usage", {"port": port}))
             self.assertEqual(token, "PRIVATE_ACCESS")
             self.assertEqual(account, "fixture-account")
@@ -173,6 +175,15 @@ class QuotaRecoveryTests(unittest.TestCase):
         result, requests = self.scenario(unknown_person=True)
         self.assertEqual(result["status"], "account_identity_unknown")
         self.assertEqual(requests, [])
+
+    def test_automatic_policy_unavailable_never_falls_back_to_direct(self):
+        for policy in (RuntimeError("PRIVATE policy"), {"port": 8123}):
+            with patch.object(recovery, "_automatic_proxy", return_value=policy,
+                              side_effect=policy if isinstance(policy, RuntimeError) else None):
+                result, requests = self.scenario(attempts={}, usage_error=RuntimeError("PRIVATE"))
+                self.assertEqual(result, {"status": "usage_unavailable"})
+                self.assertFalse(any(url == recovery.USAGE_URL or opts.get("method") == "POST"
+                                     for url, opts in requests))
 
     def test_blocked_probe_frequency_is_bounded_without_sleep(self):
         attempts = {}

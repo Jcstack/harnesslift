@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import statistics
 
-from diagnostics import number, timestamp
+from diagnostics import number, rejected_login, timestamp
 
 
 LINE_LIMIT = 16 * 1024 * 1024
@@ -26,11 +26,11 @@ TOOL_ERROR_TEXT_LIMIT = 8192
 COUNTER_BASELINE_MIN = 10_000
 INPUT_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 USAGE_FIELDS = (*INPUT_FIELDS, "output_tokens")
-EFFORTS = {"none", "low", "medium", "high", "xhigh", "max", "ultra"}
+EFFORTS = {"none", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
 TOOLS = {"Read", "Write", "Edit", "MultiEdit", "Bash", "Glob", "Grep", "NotebookEdit",
          "WebSearch", "WebFetch", "ToolSearch", "Agent", "Task", "Skill", "EnterPlanMode",
          "ExitPlanMode", "AskUserQuestion", "TaskCreate", "TaskUpdate", "TaskGet",
-         "TaskList", "TaskOutput", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete"}
+         "TaskList", "TaskOutput", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "Workflow"}
 COMMANDS = {"model", "effort", "compact", "context", "usage", "plan", "resume", "fork",
             "rewind", "clear", "cost", "status", "mcp", "permissions", "hooks", "plugin"}
 LIMITS = ("Snapshot metadata only; no inference, credentials or transcript content. "
@@ -284,7 +284,7 @@ def tool_label(value: object) -> str:
 
 def error_labels(text: str) -> list[str]:
     lower = text.lower()
-    labels = []
+    labels = ["codex_login_rejected"] if rejected_login(lower) else []
     for label, needles in (
             ("quota_or_rate_limit", ("usage limit", "usage_limit", "rate limit", "rate_limit", "model_cooldown")),
             ("connection_closed", ("connection closed",)),

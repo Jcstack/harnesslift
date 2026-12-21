@@ -39,9 +39,10 @@ type backendConfig struct {
 }
 
 type backend struct {
-	config backendConfig
-	proxy  *httputil.ReverseProxy
-	active int
+	config  backendConfig
+	proxy   *httputil.ReverseProxy
+	active  int
+	catalog map[string]modelCapability
 }
 
 type gateway struct {
@@ -52,6 +53,8 @@ type gateway struct {
 	current         string
 	backends        map[string]*backend
 	nativeActive    int
+	originActive    int
+	catalogGuard    bool
 	checkOwner      func(context.Context, int, int) error
 	requireIdentity bool
 }
@@ -182,6 +185,9 @@ func newGateway(root, manifest, keyFile string) (*gateway, error) {
 func (g *gateway) acquire() (*backend, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if !g.requireIdentity && g.paused() {
+		return nil, errors.New("account change in progress")
+	}
 	data, err := privateFile(g.root, g.manifest, 65536)
 	if err != nil {
 		return nil, err
@@ -228,10 +234,20 @@ func (g *gateway) acquire() (*backend, error) {
 				p.SetURL(target)
 				p.Out.Host = target.Host
 				p.Out.Header.Del("X-Api-Key")
+				p.Out.Header.Del("X-HarnessLift-Ultra")
+				if g.requireIdentity {
+					p.Out.Header.Del("X-HarnessLift-Persistent")
+				}
 				p.Out.Header.Set("Authorization", "Bearer "+backendKey)
 			},
 			ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) { gatewayError(w, 502) }}
 		b = &backend{config: cfg, proxy: proxy}
+		if g.catalogGuard {
+			b.catalog, err = loadCatalog(g.root, cfg.Generation)
+			if err != nil {
+				return nil, err
+			}
+		}
 		g.backends[cfg.Generation] = b
 	}
 	g.current = cfg.Generation
@@ -284,7 +300,8 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			active[id] = b.active
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"current": g.current, "active": active})
+		_ = json.NewEncoder(w).Encode(map[string]any{"current": g.current, "active": active,
+			"account_hold": g.paused(), "origin_active": g.originActive, "catalog_guard": g.catalogGuard})
 		return
 	}
 	if !validAPIPath(r.URL.Path) || (r.Method != "GET" && r.Method != "POST") {
@@ -305,6 +322,18 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { g.mu.Lock(); b.active--; g.mu.Unlock() }()
+	if g.catalogGuard && r.Method == http.MethodPost && r.URL.Path == "/v1/messages" && !permitsUltra(body, r.Header) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"Ultra needs the advertised base effort and Claude Agent tool on main turns. Check tool permissions and relaunch with the desired mode."}}`)
+		return
+	}
+	if g.catalogGuard && r.Method == http.MethodPost && (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && !permitsRequest(b.catalog, body, r.Header) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"This request does not match the current account model, mode or input capabilities. Check harnesslift models and relaunch."}}`)
+		return
+	}
 	b.proxy.ServeHTTP(w, r)
 }
 
@@ -317,6 +346,13 @@ func withOrigin(front, origin http.Handler) http.Handler {
 			if origin == nil || !strings.HasPrefix(r.URL.Path, "/bridge/origin/v1/") {
 				gatewayError(w, 404)
 				return
+			}
+			if f, ok := front.(*gateway); ok {
+				if !f.admitOrigin() {
+					gatewayError(w, 503)
+					return
+				}
+				defer func() { f.mu.Lock(); f.originActive--; f.mu.Unlock() }()
 			}
 			cloned := r.Clone(r.Context())
 			cloned.URL.Path = strings.TrimPrefix(r.URL.Path, "/bridge/origin")
@@ -334,6 +370,11 @@ func withOrigin(front, origin http.Handler) http.Handler {
 				return
 			}
 			f.mu.Lock()
+			if f.paused() {
+				f.mu.Unlock()
+				gatewayError(w, 503)
+				return
+			}
 			f.nativeActive++
 			f.mu.Unlock()
 			defer func() { f.mu.Lock(); f.nativeActive--; f.mu.Unlock() }()
@@ -392,6 +433,7 @@ func main() {
 			log.Fatal(err)
 		}
 		originGateway.requireIdentity = true
+		g.catalogGuard = true
 		origin = originGateway
 	}
 	server := &http.Server{Addr: *listen, Handler: withOrigin(g, origin), ReadHeaderTimeout: 5 * time.Second,

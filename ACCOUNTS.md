@@ -4,7 +4,43 @@ Claude Code remains the harness. Account selection changes the credential used
 by its existing local HTTP gateway. It does not start a Codex agent, replace
 Claude's conversation, or change the native Codex CLI/app login.
 
+## Renew the current login
+
+If a managed request reports that its Codex grant has been rejected, finish any
+active work. On an installed current controller with the original service
+running, use the following commands.
+
+```text
+harnesslift diagnostics --summary --hours 1
+harnesslift account reauth
+harnesslift account list
+```
+
+Complete the browser flow for the **same user and workspace**. The controller
+verifies a single active credential before and after the browser step. It
+refuses a different identity, a concurrent credential change, an active managed
+request or a pending account transaction. It updates only the selected file
+through the verified local management listener and checks the resulting grant.
+It does not import native Codex tokens, switch to a different account or
+restart a service. The active-request check is a snapshot. Avoid concurrent
+requests, including direct legacy traffic, until renewal finishes.
+
+A callback confirms receipt only. Wait for controller verification. If local
+publication is ambiguous, a private checkpoint is retained. Inspect the
+selected account and run `harnesslift account recover` before another attempt.
+Do not paste the browser URL, callback, credential or private record into logs
+or issue reports. Claude Code's own `/login` manages another login.
+
 ## Switch an already-running bridge
+
+On the reviewed ingress an account change takes the account lock, pauses new
+managed admissions, verifies that the origin and backend counters are idle,
+and reconciles the catalog before reopening. Existing work must finish first.
+A pending journal or hold after a crash requires `account recover`. A legacy
+ingress cannot acknowledge this hold. Migrate while idle before switching.
+Finish direct legacy clients separately. A startup picker and its context
+settings can still be stale after a switch. Relaunch to refresh them.
+
 
 These commands work in macOS/Linux terminals and native Windows PowerShell:
 

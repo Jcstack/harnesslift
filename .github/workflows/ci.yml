@@ -23,7 +23,7 @@ jobs:
           python-version: '3.11'
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
           cache: false
       - uses: actions/setup-node@v4
         with:
@@ -173,7 +173,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
           cache: false
       - uses: actions/setup-python@v5
         with:
@@ -204,43 +204,7 @@ jobs:
         run: python -m unittest discover -s tests -v
         env:
           CLAUDE_CODEX_DEBUG_ACL: '1'
-      - name: Verify Linux installation
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          python install.py --root "$RUNNER_TEMP/bridge" --bin-dir "$RUNNER_TEMP/bridge-bin"
-          python "$RUNNER_TEMP/bridge/bridge_models.py" verify
-          python tests/smoke_persistent.py "$RUNNER_TEMP/bridge"
-          python tests/smoke_api_contract.py "$RUNNER_TEMP/bridge/bin/cli-proxy-api"
-          python tests/probe_proxy_features.py "$RUNNER_TEMP/bridge/bin/cli-proxy-api" --report-only
-          python tests/smoke_transport.py "$RUNNER_TEMP/bridge/bin/cli-proxy-api"
-          python tests/smoke_model_state.py "$RUNNER_TEMP/bridge/bin/cli-proxy-api"
-          "$RUNNER_TEMP/bridge-bin/claude-codex" --help
-          "$RUNNER_TEMP/bridge-bin/harnesslift" --help
-      - name: Verify native Windows installation and ACLs
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          CLAUDE_CODEX_DEBUG_ACL: '1'
-        run: |
-          $bridgeRoot = Join-Path $env:RUNNER_TEMP 'claude-codex-bridge'
-          python install.py --root $bridgeRoot
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python (Join-Path $bridgeRoot 'bridge_models.py') verify
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/smoke_proxy.py $bridgeRoot
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/smoke_persistent.py $bridgeRoot
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/smoke_api_contract.py (Join-Path $bridgeRoot 'bin/cli-proxy-api.exe')
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/probe_proxy_features.py (Join-Path $bridgeRoot 'bin/cli-proxy-api.exe') --report-only
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/smoke_transport.py (Join-Path $bridgeRoot 'bin/cli-proxy-api.exe')
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/smoke_model_state.py (Join-Path $bridgeRoot 'bin/cli-proxy-api.exe')
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & (Join-Path $bridgeRoot 'bin/claude-codex.cmd') --help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & (Join-Path $bridgeRoot 'bin/harnesslift.cmd') --help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Reject broken controls and accept reference repairs without model access
+        run: python tests/offline_quality.py
+  reviewed-install:
+    uses: ./.github/workflows/candidate-proxy.yml

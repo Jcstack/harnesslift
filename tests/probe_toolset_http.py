@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import subprocess
 import threading
+import urllib.error
 
 from live_support import temporary_translator
 from probe_dynamic_toolsearch import Handler as ResponsesHandler
@@ -49,7 +50,7 @@ class Handler(ResponsesHandler):
                                   {"url": "https://example.invalid"}, "")
 
 
-def observe(binary, expect_preserved=False):
+def observe(binary, expect_preserved=False, *, guarded=False):
     if not binary.is_file():
         raise RuntimeError("Disposable translator is missing")
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -78,6 +79,20 @@ def observe(binary, expect_preserved=False):
                   {"name": "navigate", "input_schema": {"type": "object", "properties": {}}}]}
     try:
         with temporary_translator(binary, upstream, MODEL) as (port, key):
+            if guarded:
+                from probe_tool_contract import post_observed
+                assert post_observed(port, key, {**payload, "stream": False})[0] == 400
+                try:
+                    post_stream(port, key, {**payload, "stream": True})
+                except urllib.error.HTTPError as error:
+                    assert error.code == 400
+                    error.close()
+                else:
+                    raise RuntimeError("An unsupported toolset reached the provider")
+                assert not server.observations
+                # Historical results can still be carried as untrusted text.
+                # Do not offer a toolset with undefined dispatch semantics.
+                payload = {**payload, "tools": payload["tools"][-1:]}
             response = post(port, key, {**payload, "stream": False})
             events = post_stream(port, key, {**payload, "stream": True})
         blocks = [block for block in response.get("content", []) if block.get("type") == "tool_use"]
@@ -99,12 +114,13 @@ def observe(binary, expect_preserved=False):
                          if expect_preserved else not result["browser_state_marker_present"]
                          and not result["mixed_state_preserved_in_order"] and not result["state_only_preserved_as_text_item"]
                          and result["state_only_returned_as_string"])
-        if not (same and result["function_count"] == 3 and result["empty_function_names"] == 2
+        if not (same and result["function_count"] == (1 if guarded else 3)
+                and result["empty_function_names"] == (0 if guarded else 2)
                 and result["custom_navigate_present"] and state_matches and result["text_result_marker_present"] and result["nonstream_tool_name_navigate"]
                 and result["stream_tool_name_navigate"] and not result["nonstream_toolset_name_present"]
                 and not result["stream_toolset_name_present"]):
             raise RuntimeError("Synthetic toolset observation changed; reassess the compatibility finding")
-        return result
+        return {**result, "unsupported_toolsets_rejected": guarded}
     finally:
         server.shutdown()
         server.server_close()
@@ -115,8 +131,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--translator", type=Path, required=True)
     parser.add_argument("--expect-state-preserved", action="store_true", help="Require the separate browser-state candidate")
+    parser.add_argument("--require-guard", action="store_true", help="Require preflight rejection and ordered state replay")
     options = parser.parse_args()
-    print(json.dumps(observe(options.translator.resolve(), options.expect_state_preserved), sort_keys=True))
+    print(json.dumps(observe(options.translator.resolve(), options.expect_state_preserved or options.require_guard,
+                             guarded=options.require_guard), sort_keys=True))
 
 
 if __name__ == "__main__":

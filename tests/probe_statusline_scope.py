@@ -61,8 +61,13 @@ def run_case(claude, scope, wrap, *, legacy=False):
         for name in ("statusline_adapter.py", "session_models.py", "codex_usage.py", "accounts.py",
                      "api_profile.py", "windows_acl.py", "model_helper.py"):
             shutil.copyfile(source / name, adapter / name)
+        trusted = {str(work): {"hasTrustDialogAccepted": True}}
+        if main_worktree is not None:
+            # The newer client checks the owning repository as well. Both
+            # directories and the private client profile belong to this case.
+            trusted[str(main_worktree)] = {"hasTrustDialogAccepted": True}
         (config / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True,
-            "projects": {str(work): {"hasTrustDialogAccepted": True}}}), encoding="utf-8")
+            "projects": trusted}), encoding="utf-8")
         marker = root / "statusline-ran"; explicit_marker = root / "explicit-statusline-ran"
         project_marker = root / "project-statusline-ran"
         recorder = root / "statusline.py"
@@ -86,6 +91,7 @@ def run_case(claude, scope, wrap, *, legacy=False):
         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
         env = isolated_environment(root)
         env.update(CLAUDE_CONFIG_DIR=str(config), ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}",
+                   CLAUDE_CODE_GATEWAY_HINT_HEADERS="1",
             ANTHROPIC_AUTH_TOKEN="fixture-only", ANTHROPIC_DEFAULT_SONNET_MODEL=MODEL,
             CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_TELEMETRY="1", TERM="xterm-256color")
         flags = (["--restricted"] if scope in ("restricted", "restricted_explicit") else

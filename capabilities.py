@@ -18,7 +18,8 @@ LEGACY_SERVER_SOURCES = ("native_client.py", "native_services.py", "native_tools
                          "rolling_runtime.py", "launcher.py", "api_profile.py", "bridge_models.py", "windows_acl.py",
                          "desktop_adapter.py", "desktop_scope.py", "desktop_windows.py")
 MODEL_HELPER_SERVER_SOURCES = (*LEGACY_SERVER_SOURCES, "model_helper.py")
-SERVER_SOURCES = (*MODEL_HELPER_SERVER_SOURCES, "pinned_download.py")
+DOWNLOAD_SERVER_SOURCES = (*MODEL_HELPER_SERVER_SOURCES, "pinned_download.py")
+SERVER_SOURCES = (*DOWNLOAD_SERVER_SOURCES, "reasoning_modes.py")
 
 
 def environment_python(directory: Path) -> Path:
@@ -64,7 +65,7 @@ def selected_server(root: Path) -> Path:
     if (not isinstance(data, dict) or not isinstance(data.get("files"), dict) or
         hashlib.sha256(runtime_bundle.canonical(data)).hexdigest() != value["server"] or
         data.get("lock") != value["lock"] or
-        set(data.get("files", {})) not in (set(SERVER_SOURCES), set(MODEL_HELPER_SERVER_SOURCES), set(LEGACY_SERVER_SOURCES))):
+        set(data.get("files", {})) not in (set(SERVER_SOURCES), set(DOWNLOAD_SERVER_SOURCES), set(MODEL_HELPER_SERVER_SOURCES), set(LEGACY_SERVER_SOURCES))):
         raise RuntimeError("The selected capability source identity is invalid")
     for name, digest in data["files"].items():
         if not isinstance(digest, str) or len(digest) != 64:
@@ -74,7 +75,8 @@ def selected_server(root: Path) -> Path:
             raise RuntimeError("The selected capability source was modified")
     # Preserve complete historical snapshots. Reject a mixed snapshot that
     # imports a new local dependency without carrying its reviewed source.
-    for dependency, label in (("model_helper", "model helper"), ("pinned_download", "archive download helper")):
+    for dependency, label in (("model_helper", "model helper"), ("pinned_download", "archive download helper"),
+                              ("reasoning_modes", "reasoning mode helper")):
         if dependency + ".py" in data["files"]:
             continue
         for name in data["files"]:
@@ -96,13 +98,14 @@ def selected_server(root: Path) -> Path:
 
 def freeze_server(root: Path, identity: str) -> str:
     """Snapshot the reviewed entry point and all local imports for new launches."""
-    data = {"lock": identity, "files": {name: runtime_bundle.file_hash(root / name) for name in SERVER_SOURCES}}
+    contents = {name: runtime_bundle.controller_bytes(root, name) for name in SERVER_SOURCES}
+    data = {"lock": identity, "files": {name: hashlib.sha256(value).hexdigest() for name, value in contents.items()}}
     source_identity = hashlib.sha256(runtime_bundle.canonical(data)).hexdigest()
     sources = root / "capabilities" / "servers"; runtime_bundle.private_dir(sources)
     snapshot = sources / source_identity; runtime_bundle.private_dir(snapshot)
     for name in SERVER_SOURCES:
         destination = snapshot / name
-        if not destination.exists(): runtime_bundle.write_file(destination, (root / name).read_bytes(), 0o700)
+        if not destination.exists(): runtime_bundle.write_file(destination, contents[name], 0o700)
         elif runtime_bundle.file_hash(destination) != data["files"][name]:
             raise RuntimeError("An immutable capability snapshot was modified")
     if not (snapshot / "bundle.json").exists(): runtime_bundle.write_file(snapshot / "bundle.json", runtime_bundle.canonical(data), 0o600)
@@ -113,7 +116,8 @@ def install(root: Path) -> None:
     if sys.version_info < (3, 11): raise RuntimeError("Optional native capabilities require Python 3.11 or newer")
     lock = root / "requirements-capabilities.lock"
     runtime_bundle.safe_file(lock, limit=512 << 10)
-    identity = hashlib.sha256(lock.read_bytes()).hexdigest()
+    contents = runtime_bundle.controller_bytes(root, lock.name)
+    identity = hashlib.sha256(contents).hexdigest()
     directory = root / "capabilities"; runtime_bundle.private_dir(directory)
     environment = directory / ("env-" + identity)
     marker = environment / ".bridge-capability-lock"
@@ -122,6 +126,8 @@ def install(root: Path) -> None:
         runtime_bundle.private_dir(environment)
         print("Creating an isolated, hash-locked capability environment", flush=True)
         venv.EnvBuilder(with_pip=True, symlinks=os.name != "nt").create(environment)
+        lock = environment / "requirements-capabilities.lock"
+        runtime_bundle.write_file(lock, contents, 0o600)
         allowed = ("PATH", "HOME", "TMPDIR", "LANG", "SYSTEMROOT", "COMSPEC", "PATHEXT", "LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP",
                    "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy")
         child_env = {name: os.environ[name] for name in allowed if name in os.environ}

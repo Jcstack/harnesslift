@@ -24,6 +24,11 @@ DOCS_CATALOG_URL = "https://developers.openai.com/api/docs/models.md"
 DOCS_MODEL_BASE = "https://developers.openai.com/api/docs/models/"
 MODEL_ID = re.compile(r"gpt-[0-9]+(?:\.[0-9]+)?-[a-z0-9-]+\Z")
 REQUIRED_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+# The December 2026 model cards omit the list for these two models. The
+# Responses-specific deployment checklist explicitly lists all five levels.
+# Never infer efforts for a future model or import subscription-only limits.
+# https://developers.openai.com/api/docs/guides/deployment-checklist
+CHECKLIST_EFFORTS = {"gpt-6.2-astra", "gpt-6.2-sol"}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -136,17 +141,25 @@ def key_command(root: Path, action: str) -> int:
 def parse_model_markdown(model_id: str, markdown: str) -> dict | None:
     if not MODEL_ID.fullmatch(model_id):
         return None
-    declared_id = re.search(r"(?m)^Model ID: `([^`]+)`\s*$", markdown)
-    if declared_id is None or declared_id.group(1) != model_id:
+    declared_ids = re.findall(r"(?m)^Model ID: `([^`]+)`\s*$", markdown)
+    if declared_ids != [model_id]:
         return None
     context = re.search(r"(?m)^- ([\d,]+) context window\s*$", markdown)
     efforts = (re.search(r"`reasoning\.effort` supports ([\s\S]{0,200}?)\.", markdown) or
-               re.search(r"(?im)^Reasoning\.effort supports:\s*([^\n]+)$", markdown))
+               re.search(r"(?im)^Reasoning\.effort supports:\s*([^\n]+)$", markdown) or
+               re.search(r"(?m)^For a fixed \[reasoning effort\]\([^\n)]{1,200}\), choose ([^.\n]{1,200})\.", markdown))
     modalities = re.search(r"(?m)^- Input modalities: ([^\n]+)$", markdown)
     tools = re.search(r"(?ms)^## Supported tools\n([\s\S]*?)(?=^## |\Z)", markdown)
-    if not (context and efforts and modalities and tools):
+    if not (context and modalities and tools):
         return None
-    levels = set(re.findall(r"\b(none|low|medium|high|xhigh|max)\b", efforts.group(1)))
+    if efforts:
+        levels = set(re.findall(r"\b(none|low|medium|high|xhigh|max)\b", efforts.group(1)))
+    elif (model_id in CHECKLIST_EFFORTS and
+          "The API rejects requests that set reasoning effort to `none`." in markdown and
+          not re.search(r"(?i)reasoning[._ ]effort.{0,30}(?:supports|only|choose)", markdown)):
+        levels = REQUIRED_EFFORTS
+    else:
+        return None
     if not REQUIRED_EFFORTS.issubset(levels) or "text" not in modalities.group(1).split(", "):
         return None
     if not re.search(r"(?m)^- web_search\s*$", tools.group(1)):
@@ -193,12 +206,14 @@ def discover_models(key: str) -> dict[str, dict]:
                 continue
             if parsed is not None:
                 models[model_id] = parsed
+            else:
+                unavailable.append(model_id)
     if not models:
         raise RuntimeError("No API model has verified context, reasoning effort, text input, and web search metadata")
     print(f"OpenAI API discovery: {len(available)} GPT IDs, {len(candidates)} documented, "
           f"{len(models)} eligible", file=sys.stderr)
     if unavailable:
-        print("OpenAI API model pages unavailable: " + ", ".join(sorted(unavailable)), file=sys.stderr)
+        print("OpenAI API model pages unavailable or unverified: " + ", ".join(sorted(unavailable)), file=sys.stderr)
     return dict(sorted(models.items()))
 
 

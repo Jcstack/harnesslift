@@ -4,7 +4,8 @@ The client, home, workspace, credentials and origin are disposable. This does
 not establish a real model's entitlement or actual reasoning behavior.
 """
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import argparse
 import json
 import os
@@ -17,13 +18,47 @@ import threading
 
 from claude_fixture import isolated_environment
 from live_support import temporary_translator
+from probe_effort_rejection_gateway import RelayHandler
 
 
-FAMILIES = {"sol": ("gpt-6.1-sol", "claude-sonnet-5-5"),
+FAMILIES = {"current-sol": ("gpt-6.2-sol", "claude-sonnet-5-5"),
+            "current-astra": ("gpt-6.3-astra", "claude-opus-5-5"),
+            "sol": ("gpt-6.1-sol", "claude-sonnet-5-5"),
             "terra": ("gpt-6.1-terra", "claude-sonnet-5-5"),
             "astra": ("gpt-6-astra", "claude-opus-5-5"),
             "luna": ("gpt-6-luna", "claude-haiku-5-5")}
 LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+@contextmanager
+def classified_translator(binary, upstream, model, origin):
+    """Classify on the Messages side, measure on the Responses side.
+
+    The synthetic relay handles one request at a time. It forwards auxiliary
+    requests too, without depending on the proxy forwarding vendor headers.
+    Unknown classes continue to count, so unexpected traffic fails the test.
+    """
+    origin.auxiliary = False
+    origin.auxiliary_requests = 0
+
+    class ClassifiedRelay(RelayHandler):
+        def do_POST(self):
+            origin.auxiliary = self.headers.get("x-claude-code-request-class") == "auxiliary"
+            try:
+                super().do_POST()
+            finally:
+                origin.auxiliary = False
+
+    with temporary_translator(binary, upstream, model) as (port, key):
+        with HTTPServer(("127.0.0.1", 0), ClassifiedRelay) as relay:
+            relay.target_port, relay.efforts = port, []
+            thread = threading.Thread(target=relay.serve_forever, daemon=True)
+            thread.start()
+            try:
+                yield relay.server_port, key
+            finally:
+                relay.shutdown()
+                thread.join(timeout=2)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -32,9 +67,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-        self.server.bodies.append(body)
-        self.server.requests.append({"model": body.get("model"),
-                                     "effort": (body.get("reasoning") or {}).get("effort")})
+        if getattr(self.server, "auxiliary", False):
+            self.server.auxiliary_requests += 1
+        else:
+            self.server.bodies.append(body)
+            self.server.requests.append({"model": body.get("model"),
+                                         "effort": (body.get("reasoning") or {}).get("effort")})
         item = {"id": "msg_fixture", "type": "message", "role": "assistant", "status": "completed",
                 "content": [{"type": "output_text", "text": "DONE", "annotations": []}]}
         response = {"id": "resp_fixture", "model": self.server.model, "status": "in_progress"}
@@ -180,13 +218,14 @@ def main():
         thread.start()
         environment = isolated_environment(root)
         environment.update(CLAUDE_CONFIG_DIR=str(config), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+                               CLAUDE_CODE_GATEWAY_HINT_HEADERS="1",
                            DISABLE_TELEMETRY="1", CLAUDE_CODE_TMPDIR=str(root), TMPDIR=str(root),
                            TMP=str(root), TEMP=str(root))
         spec = {"context_window": 500000, "supports_search_tool": True, "input_modalities": ["text"],
                 "supported_reasoning_levels": [{"effort": value} for value in LEVELS]}
         upstream = {"state": {"port": server.server_port}, "key": "synthetic-local-upstream", "models": {model: spec}}
         try:
-            with temporary_translator(binary, upstream, model) as (port, key):
+            with classified_translator(binary, upstream, model, server) as (port, key):
                 environment.update(ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}", ANTHROPIC_AUTH_TOKEN=key,
                                    ANTHROPIC_DEFAULT_SONNET_MODEL=model)
                 cli = {}
@@ -208,6 +247,7 @@ def main():
                     cli[level] = successful and len(sent) == 1 and sent[0] == {"model": model, "effort": level}
                 tui = interactive(claude, settings, work, config, environment, server, model)
                 print(json.dumps({"synthetic_only": True, "family": args.family,
+                                  "auxiliary_requests": server.auxiliary_requests,
                                   "cli_roundtrip": cli, "interactive_roundtrip": tui}, sort_keys=True))
                 if not all(cli.values()) or ("skipped" not in tui and not all(tui.values())):
                     raise RuntimeError("Synthetic effort round trip failed")

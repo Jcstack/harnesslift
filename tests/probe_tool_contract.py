@@ -85,7 +85,7 @@ class SyntheticUpstream(BaseHTTPRequestHandler):
             return
 
 
-def observe(binary):
+def observe(binary, *, output_guard=False):
     if not binary.is_file():
         raise RuntimeError("Disposable proxy binary is missing")
     SyntheticUpstream.requests = []
@@ -161,6 +161,23 @@ def observe(binary):
                 bad_status, bad_response = post_observed(port, local_key, {**base,
                     "messages": [{"role": "user", "content": "synthetic_bad_arguments"}],
                     "tools": [strict_tool]})
+                strict_stream = {}
+                if output_guard:
+                    for valid in (True, False):
+                        text = "synthetic_stream_case" + ("" if valid else " synthetic_bad_arguments")
+                        events = [event for _, event in post_stream(port, local_key, {**base, "stream": True,
+                                  "messages": [{"role": "user", "content": text}], "tools": [strict_tool]})]
+                        tools = [event for event in events if event.get("content_block", {}).get("type") == "tool_use"]
+                        args = "".join(event.get("delta", {}).get("partial_json", "") for event in events)
+                        types = [event.get("type") for event in events]
+                        if valid:
+                            assert len(tools) == 1 and json.loads(args) == {"value": "fixture"}
+                            assert "error" not in types and types[-1] == "message_stop"
+                        else:
+                            assert not tools and not args and "error" in types and "message_stop" not in types
+                        strict_stream["valid_stream" if valid else "invalid_stream_blocked"] = True
+                if output_guard and len(SyntheticUpstream.requests) != 4:
+                    raise RuntimeError("The translator dropped or retried a strict tool request")
                 if not 1 <= len(SyntheticUpstream.requests) <= 5 or not all(SyntheticUpstream.authorization_ok):
                     raise RuntimeError("Synthetic upstream control did not complete")
                 first = SyntheticUpstream.requests[0]
@@ -173,7 +190,7 @@ def observe(binary):
                 bad_calls = [part for part in (bad_response or {}).get("content", []) if part.get("type") == "tool_use"]
                 if len(direct_calls) != 1 or direct_calls[0].get("name") != NAME:
                     raise RuntimeError("Synthetic direct tool-call control failed")
-                return {"synthetic_only": True, "fake_upstream_only": True,
+                return {**strict_stream, "synthetic_only": True, "fake_upstream_only": True,
                         "claude_code_client_tested": False, "model_inference": False,
                         "explicit_strict_true_preserved": first_tools[0].get("strict") is True,
                         "input_example_visible_to_fake_upstream": EXAMPLE in json.dumps(first),
@@ -209,12 +226,17 @@ def main():
                         help="Require the experimental request guard, not complete strict output validation")
     parser.add_argument("--require-caller-only-guard", action="store_true",
                         help="Require only caller-policy rejection and unchanged unsupported strict behavior")
+    parser.add_argument("--require-output-guard", action="store_true",
+                        help="Require strict nonstream and stream output validation, including a valid control")
     options = parser.parse_args()
-    if options.require_preflight_guard and options.require_caller_only_guard:
+    if (options.require_preflight_guard or options.require_output_guard) and options.require_caller_only_guard:
         raise RuntimeError("Choose one synthetic guard candidate")
-    result = observe(options.translator.resolve())
+    result = observe(options.translator.resolve(), output_guard=options.require_output_guard)
     print(json.dumps(result, sort_keys=True))
-    if options.require_preflight_guard and not (
+    if options.require_output_guard and (result["invalid_strict_arguments_status"] != 502 or
+                                         result["invalid_strict_arguments_returned_as_tool_use"]):
+        raise RuntimeError("Strict nonstream output validation failed")
+    if (options.require_preflight_guard or options.require_output_guard) and not (
             result["explicit_strict_true_preserved"] and
             result["programmatic_only_status"] == 400 and not result["programmatic_only_contacted_fake_upstream"] and
             result["programmatic_only_stream_status"] == 400 and not result["programmatic_only_stream_contacted_fake_upstream"] and

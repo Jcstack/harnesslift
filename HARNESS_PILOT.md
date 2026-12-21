@@ -1,5 +1,31 @@
 # Local GPT harness pilot
 
+## Offline controls added on 2026-12-21
+
+```text
+python tests/offline_quality.py
+python tests/offline_quality.py --prepare NEW_PRIVATE_DIRECTORY
+```
+
+The [generator](tests/offline_quality.py) builds seven deterministic cases
+covering multi-file changes, retry debugging, dependency ordering, test repair
+against mutants, a second-stage journal repair across process restarts, a PNG
+grid and permission-aware tool selection. Each task has a workspace, prompt,
+starting hash manifest and a separate acceptance program. The continuation
+case has a second prompt. The self-test rejects all seven starting states and
+accepts seven fixed examples. It launches no model.
+
+Expose only a fresh workspace and the relevant prompt to any future runner.
+Keep acceptance files and starting hashes outside that runner's reach. The
+generator does not isolate arbitrary code. Use an independently verified
+sandbox for evaluating submissions. Pair trials on the same starting hashes,
+tools and budgets. Vary one model, harness, adapter or cache condition at a
+time. Retain failures and timeouts, report repeated samples, and record
+requested and observable model identities separately. No new model quality
+or superiority result follows from these controls.
+
+## Prior pilot
+
 Run on 2026-10-30. **Both paths solved this one synthetic task in both retained runs. Claude Code did not demonstrate a quality advantage; its observed runs took longer.** This is a transport and evaluation-method pilot, not a coding leaderboard or an Opus parity result. No Claude account or OpenAI project API key was available or used. Inference used the existing ChatGPT subscription.
 
 ## Task and setup

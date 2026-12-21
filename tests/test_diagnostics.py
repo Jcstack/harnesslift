@@ -13,6 +13,58 @@ import rolling_runtime
 
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_explicit_login_rejection_is_separate_from_general_503(self):
+        import session_audit
+        detail = ("auth_unavailable: no auth available (provider=codex, model=fixture; "
+                  "last upstream error: unauthorized: PRIVATE. Please log in again.)")
+        self.assertTrue(diagnostics.rejected_login(detail))
+        self.assertEqual(session_audit.error_labels(detail), ["codex_login_rejected"])
+        for unrelated in ("503", "auth_unavailable", "Please log in again", detail.replace("codex", "other"),
+                          detail.replace("unauthorized", "quota")):
+            self.assertFalse(diagnostics.rejected_login(unrelated))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "private.log"
+            path.write_text("[2026-01-02T12:00:00Z] [aabbccdd] " + detail + "\n")
+            summary = diagnostics.proxy_summary(path, datetime(2025, 1, 1, tzinfo=timezone.utc))
+            self.assertEqual(summary["codex_login_rejection_mentions"], 1)
+            self.assertNotIn("PRIVATE", json.dumps(summary))
+
+    def test_aggregate_summary_separates_endings_from_http_and_redacts_joins(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "PRIVATE.log"
+            lines = []
+            for index, (outcome, event, error, kind, gap) in enumerate((
+                    ("completion_event", "response.completed", "none", "none", 30100),
+                    ("terminal_event", "error", "none", "reported_incomplete", 100),
+                    ("eof", "response.output_text.delta", "none", "none", 100),
+                    ("read_error", "response.created", "cancelled", "none", 30000),
+                    ("read_error", "response.created", "timeout", "none", 8000))):
+                prefix = f"[2026-01-02T12:00:00Z] [aabbccd{index}] "
+                lines.append(prefix + f"codex stream observation: phase=stream outcome={outcome} "
+                    f"last_event={event} prior_event=none data_items=3 elapsed_ms=45000 since_read_ms=0 "
+                    f"event_gap_ms=1 max_read_gap_ms={gap} read_error={error} failure_kind={kind} "
+                    "output_text_state=nonempty\n")
+                lines.append(prefix + '[info] [gin.go:1] 200 | 45s | PRIVATE_HOST | POST "/v1/responses"\n')
+            path.write_text("".join(lines))
+            log = diagnostics.proxy_summary(path, datetime(2026, 1, 1, tzinfo=timezone.utc))
+            report = diagnostics.incident_summary({"proxy": log,
+                "managed": {"recorded": True, "backends": [{"current": True, "generation_tag": "PRIVATE", **log}]},
+                "session_audit": {"sessions": [{"main": {"session_tag": "PRIVATE", "api_error_records": 1},
+                                                "children": [{"tool_error_results": {"PRIVATE": 2}}]}]}})
+        for key in ("origin", "managed", "managed_current"):
+            row = report[key]
+            self.assertEqual(row["http"], {"200": 5})
+            self.assertEqual(row["observed_endings"], {"completed": 1, "cancelled": 1, "read_timeout": 1,
+                             "upstream_reported_disconnect": 1, "missing_terminal": 1})
+            self.assertEqual(row["noncompletion_text"], {"nonempty": 4})
+            self.assertEqual(row["max_read_gap"]["completed"]["at_least_30s"], 1)
+            self.assertEqual(row["max_read_gap"]["other_endings"]["under_30s"], 3)
+            self.assertEqual(row["recent_noncompletion_unique_http_200"], 4)
+        self.assertEqual(report["main"]["api_error_records"], 1)
+        self.assertEqual(report["children"]["tool_errors"], 2)
+        for private in ("PRIVATE", "aabbccd", "2026-", str(path)):
+            self.assertNotIn(private, json.dumps(report))
+
     def test_output_text_observation_is_optional_fixed_and_private(self):
         stream = ('codex stream observation: phase=stream outcome=eof '
                   'last_event=response.content_part.added prior_event=response.output_item.added '

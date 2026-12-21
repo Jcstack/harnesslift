@@ -100,29 +100,16 @@ checks their values through a real Claude Code client and translator against a
 fake Responses server. Similar labels across model families do not imply equal
 reasoning work, and a fake server does not establish actual model access.
 
-The subscription catalog can also advertise `ultra`. OpenAI's [model guide](https://learn.chatgpt.com/docs/models#choose-a-model)
-describes Ultra as using subagents; the [Sol API specification](https://developers.openai.com/api/docs/models/gpt-6.1-sol)
-lists `low`, `medium`, `high`, `xhigh`, and `max` as model request levels.
-In the inspected Codex 0.166.0 bundled catalog, Astra, GPT-6.1 Sol and GPT-6.1
-Terra each advertise `multi_agent_reasoning_effort: xhigh`. That version's
-[resolver](https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/protocol/src/openai_models/reasoning_effort.rs)
-maps Ultra to the advertised supported multi-agent base for an ordinary model
-request; if the field is absent or invalid it uses its own fallbacks. The
-catalog and resolver can change, and a local catalog is not a verified live
-account entitlement list. The `models` command displays the advertised base
-when present, without guessing the fallback or changing any request.
-
-Claude Code has its own independent [ultracode setting](https://code.claude.com/docs/en/model-config#adjust-effort-level).
-On Claude Code 2.1.284 and later, `/effort ultracode` enables dynamic workflows
-at the session's existing effort; `--effort ultracode` starts at `xhigh`.
-For a configuration similar to the inspected Codex model-request base, select
-`/effort xhigh` and enable Claude's ultracode. Claude still chooses and manages
-its own agents and workflow, and these commands do not reproduce or benchmark
-Codex Ultra's orchestration. `max` is a separate, higher single-request effort
-on models that support it; this bridge does not silently substitute either
-`max` or `ultra` for the user's selection.
+The [mode guide](REASONING_MODES.md) records the current resolution rules
+and the difference between Claude workflows and Codex orchestration. The
+versioned runtime uses the selected model's multi-agent base for Ultra. The
+two tested catalog rows advertised `xhigh`. Persistent needs GPT-6.3 Astra,
+a separate time budget, clock and compatible credential owner. The model
+registration and the protocol probes cannot prove account entitlement.
 
 ## Community project review
+
+The following table is historical. The [current source profile](RUNTIME.md#build-and-install) replaces the October proxy pin.
 
 Popularity was a discovery signal, not the decision rule. Checked upstream repositories, releases, documentation, and open issues on 2026-10-30:
 

@@ -4,6 +4,30 @@ HarnessLift versions describe this wrapper and documentation, independently of t
 
 ## Unreleased
 
+### 2026-12-21
+
+- Build the reviewed v8.1.33 origin, Messages translator and TLS gateway from
+  verified sources. Keep the stock-only option explicit. Pin Claude Code
+  2.1.353 in the fixture and refresh the optional hash-locked wheels.
+- Support [Persistent and Ultra](REASONING_MODES.md) as launch modes, enforce
+  current account capabilities, reject changed Ultra settings and preserve
+  ordinary effort levels. Warn at the announced auto-review cutoff.
+- Recognize a rejected Codex login separately from transient 503 errors,
+  provide same-owner renewal, serialize managed account transitions, and
+  summarize stream failures without raw log data.
+- Validate a bounded strict-tool subset, preserve deferred tool identity and
+  retry advice, and block unsafe calls. Partial tool effects are never a
+  reason to start an autonomous bridge retry.
+- Publish compatible controllers by selector, add cooperative quota handoff,
+  opt-in pinned usage proxy checks, Linux user login support and Windows
+  network diagnostics. First migration still requires an idle installation.
+- Add seven offline coding tasks and a [per-item acceptance ledger](PLAN_COVERAGE.md).
+  [Rollback and session impact](RUNTIME.md#upgrade-and-rollback) depend on
+  whether the change affects a controller, translator or listener.
+
+### Earlier changes
+
+
 - Retry a pinned release download once through GitHub's official asset API
   after HTTP 502/503/504 or a typed network timeout. Use no account credentials,
   enforce HTTPS and a byte limit, and verify the original SHA-256 before

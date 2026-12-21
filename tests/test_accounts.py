@@ -306,6 +306,17 @@ class AccountTests(unittest.TestCase):
     def test_oauth_is_loopback_only_staged_and_redacted(self):
         callback_errors = []
         exchanges = []
+        ports = []
+        real_bind = accounts.HTTPServer.server_bind
+
+        def bind_fixture(server):
+            # A real authorization may be listening on the fixed callback
+            # port. Keep the expected Host header but own a separate socket.
+            self.assertEqual(server.server_address, ("127.0.0.1", 1455))
+            server.server_address = ("127.0.0.1", 0)
+            real_bind(server)
+            ports.append(server.server_port)
+
         def open_browser(url, new):
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
             self.assertTrue(url.startswith(accounts.AUTHORIZE_URL + "?"))
@@ -315,12 +326,14 @@ class AccountTests(unittest.TestCase):
             def callback():
                 try:
                     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                    bad = "http://127.0.0.1:1455/auth/callback?state=wrong&code=ignored"
+                    target = f"http://127.0.0.1:{ports[0]}/auth/callback?"
+                    headers = {"Host": "127.0.0.1:1455"}
+                    bad = urllib.request.Request(target + "state=wrong&code=ignored", headers=headers)
                     with self.assertRaises(urllib.error.HTTPError) as caught:
                         opener.open(bad, timeout=3)
                     caught.exception.close()
-                    good = "http://127.0.0.1:1455/auth/callback?" + urllib.parse.urlencode({
-                        "state": query["state"][0], "code": "synthetic-authorization-code"})
+                    good = urllib.request.Request(target + urllib.parse.urlencode({
+                        "state": query["state"][0], "code": "synthetic-authorization-code"}), headers=headers)
                     with opener.open(good, timeout=3) as response:
                         self.assertEqual(response.status, 200)
                         self.assertNotIn(b"synthetic-authorization-code", response.read())
@@ -340,7 +353,8 @@ class AccountTests(unittest.TestCase):
             native = root / "native-auth.json"
             native.write_text("untouched")
             output = StringIO()
-            with patch.object(accounts.webbrowser, "open", side_effect=open_browser), \
+            with patch.object(accounts.HTTPServer, "server_bind", bind_fixture), \
+                    patch.object(accounts.webbrowser, "open", side_effect=open_browser), \
                     patch.object(accounts, "request_json", side_effect=exchange), redirect_stdout(output):
                 destination = accounts.oauth_login(root, "secondary", timeout=5)
             self.assertFalse(callback_errors, callback_errors)
@@ -377,9 +391,16 @@ class AccountTests(unittest.TestCase):
             self.assertEqual(path.read_text(), "keep")
             with socket.socket() as blocker:
                 blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                blocker.bind(("127.0.0.1", 1455))
+                blocker.bind(("127.0.0.1", 0))
                 blocker.listen()
-                with self.assertRaisesRegex(RuntimeError, "occupied"):
+                real_bind = accounts.HTTPServer.server_bind
+                def bind_fixture(server):
+                    self.assertEqual(server.server_address, ("127.0.0.1", 1455))
+                    server.server_address = blocker.getsockname()
+                    real_bind(server)
+                with patch.object(accounts.HTTPServer, "server_bind", bind_fixture), \
+                        patch.object(accounts.webbrowser, "open", side_effect=AssertionError), \
+                        self.assertRaisesRegex(RuntimeError, "occupied"):
                     accounts.oauth_login(root, "another")
 
     def test_incomplete_tokens_fail_closed(self):

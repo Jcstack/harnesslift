@@ -1,5 +1,40 @@
 # Runtime verification and release work
 
+## 2026-12-21 operating notes
+
+Start with `harnesslift bridge status` and
+`harnesslift diagnostics --summary --hours 1`. A healthy local listener and a
+populated picker can coexist with rejected upstream authorization. A specific
+Codex `auth_unavailable` response with an unauthorized login signal is
+terminal for the reviewed translator. It returns a safe
+[renewal hint](ACCOUNTS.md#renew-the-current-login) and suppresses retry
+advice for that request. A bare 503, an exhausted quota or a missing terminal
+event must be investigated separately. Existing installations keep their
+original behavior until upgraded. A failed external SessionStart command
+is a local Claude hook issue. Inspect only that command, back up settings
+and retain unrelated hooks. A nonblocking hook warning alone cannot explain
+a provider denial.
+
+## Login recovery
+
+Linux support is opt-in with `harnesslift autostart enable` and requires
+a working systemd 250+ user manager. The generated unit uses
+[`Type=exec` and `ExitType=cgroup`](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html).
+Disabling the entry prevents further recovery and allows owned children
+to finish. The watcher can remain dormant while they exit. No system-wide
+unit or lingering user session is installed. Use
+`harnesslift autostart status` to inspect the registration.
+
+On Windows the same status command classifies login network settings.
+PAC, SOCKS-only and bypass rules need explicit operator configuration.
+A static system proxy is not automatically inherited. The check does not
+print hosts, addresses or credentials. A local metadata check cannot
+establish external connectivity. The [platform tests](tests/test_login_platforms.py)
+cover unit ownership, refusal and classifications. Actual restart and login
+behavior on each target machine remains a separate acceptance step.
+
+## Earlier operator evidence
+
 Checked 2026-10-30. Existing user sessions and the authenticated service remained running. Temporary proxies received only a private localhost client key. No OAuth file, OpenAI project key, raw user transcript or production trading file entered these tests or this repository.
 
 ## Context correction

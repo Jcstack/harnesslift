@@ -11,7 +11,7 @@ Claude Code ──Anthropic Messages──> 127.0.0.1 + private local key
 
 The repository contains source and an example config only. It does **not** contain the upstream proxy binary, OAuth credentials, API keys, private prompts, user transcripts, or runtime logs. Demo and test inputs are explicitly synthetic.
 
-The default installer remains pinned to the reviewed upstream release. A source-locked runtime bundle adds cache-preserving dynamic tools and native search-state replay behind a stable TLS listener. It can be activated without replacing the original service used by existing sessions. CI uses no model credentials, and local live probes use only the existing service's localhost key. See [runtime rollout](RUNTIME.md), the [community review and release gate](COMMUNITY_REVIEW.md), [measured cache and rolling-backend results](OPERATIONS.md), [model-versus-harness evidence](MODEL_HARNESS_EVIDENCE.md), and [local GPT harness pilot](HARNESS_PILOT.md).
+The default installer builds a pinned, source-locked runtime that adds cache-preserving dynamic tools and native search-state replay behind a stable TLS listener. The initial migration requires an idle installation. Compatible translator upgrades can drain in-flight requests. CI uses no model credentials, and local live probes use only the existing service's localhost key. See [runtime rollout](RUNTIME.md), the [community review and release gate](COMMUNITY_REVIEW.md), [measured cache and rolling-backend results](OPERATIONS.md), [model-versus-harness evidence](MODEL_HARNESS_EVIDENCE.md), and [local GPT harness pilot](HARNESS_PILOT.md).
 
 ## Quick start
 
@@ -76,7 +76,8 @@ The API route is separate from subscription OAuth and uses separate service port
 
 - macOS, Linux, or native Windows on ARM64/aarch64 or x64
 - On Windows: Windows 10 1809+ or Windows Server 2019+ and an NTFS installation directory. Windows Subsystem for Linux uses the Linux instructions.
-- Claude Code installed and on `PATH` (verified with Claude Code 2.1.312–2.1.316)
+- Claude Code on `PATH`. The current locked client is 2.1.353. [Reasoning modes](REASONING_MODES.md) require 2.1.316 or newer.
+- Git, module download access or a warm Go cache, and Go 1.26.10+ for the default build. If needed, the installer downloads a verified temporary Go 1.27.5. macOS requires Command Line Tools. A trusted [local bundle](RUNTIME.md#build-and-install) skips compilation.
 - Python 3.10+; on macOS/Linux/WSL, `bash` and `lsof`
 - A ChatGPT account with Codex model access
 - Or, for `claude-codex api`, an OpenAI API project key with access to supported GPT models
@@ -99,11 +100,11 @@ claude-codex models
 claude-codex usage
 ```
 
-The installer downloads the pinned [CLIProxyAPI v8.0.46 release](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.0.46), verifies its published SHA-256 digest, and saves it under `~/.local/share/claude-codex-http-bridge/` on macOS/Linux or `%LOCALAPPDATA%\claude-codex-http-bridge\` on Windows. It generates a random local key and a private config on your own machine. `codex-login` opens the OAuth flow and stores the resulting credential only in the installation's private `auth/` directory. The Windows installer adds its private `bin` directory to the current user's PATH; open a new terminal to use the command.
+The installer verifies the pinned [CLIProxyAPI v8.1.33](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.33) source archive, builds the patched runtime and installs it under `~/.local/share/claude-codex-http-bridge/` on macOS/Linux or `%LOCALAPPDATA%\claude-codex-http-bridge\` on Windows. It generates a random local key and a private config on your own machine. `codex-login` opens the OAuth flow and stores the resulting credential only in the installation's private `auth/` directory. The Windows installer adds its private `bin` directory to the current user's PATH; open a new terminal to use the command.
 
 If either `harnesslift` or `claude-codex` already exists as an unrelated command at the install location, a preflight rejects the conflict before writing installation files. Use `--replace-command` only when you want the new wrapper to replace that command. It does not copy or remove any existing OAuth credential. A matching managed wrapper can be reused.
 
-Reinstalling controller source is not yet a multi-file atomic update and has not been proven safe while other launches or sessions depend on the installation. Wait until those sessions and background tasks finish before reinstalling source. The separately reviewed `claude-codex bridge upgrade BUNDLE` can roll the managed backend while admitted streams drain, but it does not update the controller scripts or replace a running ingress.
+For the first migration, finish foreground and background work, stop the subscription bridge and any running API service, then run the installer again. It refuses pending account changes and recorded service state. A new installation uses versioned controller sources. Compatible updates and rollback can change one selector while existing Python processes keep their loaded modules. The [runtime guide](RUNTIME.md#build-and-install) distinguishes controller updates, rolling translator changes and cold listener replacement.
 
 For an isolated installation, pass `--root /private/path --bin-dir /private/path` to `install.sh` on POSIX, or `--root C:\private\path` to `install.py` on Windows.
 
@@ -117,10 +118,13 @@ Anthropic's free server-side review. See [auto-mode configuration and checks](AU
 ```bash
 cd /path/to/your/project
 claude-codex                         # newest catalog-listed Sol
-claude-codex --model gpt-6-sol       # exact model ID
-claude-codex --model gpt-5.6-sol --effort max
+claude-codex --model gpt-6.2-sol --effort max
+claude-codex --persistent             # or --persistence, defaults to GPT-6.3 Astra
+claude-codex --ultra                  # or --effort ultra
+claude-codex account reauth           # renew the selected Codex grant in a browser
+claude-codex diagnostics --summary    # local aggregate counts
 claude-codex bridge status            # localhost service state
-claude-codex autostart enable         # restore the subscription bridge at login (macOS/Windows)
+claude-codex autostart enable         # restore the subscription bridge at login (macOS, Windows, systemd 250+)
 claude-codex autostart status         # login recovery and last local health result
 claude-codex bridge reload            # replace a managed backend and drain old requests
 claude-codex bridge rollback          # restore the previously recorded managed runtime
@@ -137,14 +141,7 @@ Inside Claude Code:
 
 The model list, context windows, compaction settings and HUD mapping come from an authenticated **local proxy** catalog at session start. In the pinned proxy source, Codex subscription registrations select models by a recorded plan type from the proxy's catalog; an unknown plan falls back to its Pro catalog. Catalog data can be embedded, cached or refreshed from the proxy project's community-maintained sources. A successful local authenticated lookup does not prove a fresh OpenAI account-specific entitlement list or verify every advertised limit. Discovery uses a valid `max_context_window`, preserves `context_window` as the default, and otherwise uses the declared default. New sessions refresh the local snapshot; running sessions retain their startup settings. The proxy release itself stays pinned until its checksum and compatibility have been reviewed. See [catalog provenance](OPERATIONS.md#subscription-model-catalog-provenance).
 
-For Codex catalog rows advertising Ultra, `claude-codex models` also shows a
-model's advertised multi-agent base effort when provided. That field is a
-catalog hint, not a Claude Code effort setting or proof that an account can use
-Ultra. In the inspected Codex 0.166.0 catalog, Astra, 6.1 Sol and 6.1 Terra
-advertised `xhigh` as the base; Codex adds its own subagent orchestration.
-The value can vary with the model and catalog. Claude Code's `xhigh` plus its
-own ultracode workflow is a similar configuration, not an implementation or
-benchmark of Codex Ultra. See [the effort details](CAPABILITY_AUDIT.md#reasoning-effort-and-ultra).
+Use the [mode guide](REASONING_MODES.md) for Persistent, Ultra and their `--effort` spellings. `models` displays `persistent-advertised` and `ultra-advertised-base` for relevant catalog rows. The launcher checks the catalog, runtime and client before starting Claude. For Ultra it requests Claude's own workflows at the model's supported multi-agent base. For Persistent the translator places the main task on a time budget. The slash menu still controls ordinary fixed efforts.
 
 With an activated [reviewed runtime bundle](RUNTIME.md), new launches use the stable TLS endpoint automatically. Existing direct sessions retain their original service. `bridge reload` keeps the TLS listener and active model streams; replacing that listener or the legacy origin itself is a separate migration. `diagnostics` reports origin and managed backend logs separately, without reading keys or summing duplicate layer counts.
 
@@ -188,7 +185,7 @@ Fine-grained tool-input streaming is enabled by default on the **subscription** 
 
 The localhost proxy starts on first use and is reused by later `claude-codex` sessions, including detached `/background` and `--bg` work. Run `claude-codex bridge status` to inspect it, and `claude-codex bridge stop` after background work has finished; stopping it disconnects any still-running sessions. Claude-account features such as Remote Control have [separate provider requirements](https://code.claude.com/docs/en/remote-control#requirements). OpenAI's [public SIWC flow](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) has tool restrictions, while this installation uses the Codex backend. Its model capabilities still require explicit Claude-side tool integration and route-specific execution tests; see [the audit correction](OPERATIONS.md).
 
-On macOS and Windows, `claude-codex autostart enable` installs a current-user login check. The running check targets a 120-second interval and checks healthy services using local metadata only; operating-system scheduling and sleep can delay checks. On macOS the agent requires a graphical user login and does not provide pre-login recovery. A successful manual `bridge stop` pauses recovery until `bridge start` or a new session starts the service again; `autostart disable` removes the login check without stopping running sessions. With a reviewed managed runtime, recovery reuses its saved TLS port, CA, and client key. If that port belongs to another process or the private identity is missing, recovery fails closed; it does not kill the other process or create a different identity. A process or computer restart interrupts active streams, and recovery does not replay them. Login recovery for Linux is not yet provided; `bridge start` and ordinary launches can restore a dead managed endpoint on all supported platforms. Actual macOS reboot and Windows user-login behavior remain unverified.
+On macOS, Windows and Linux with a systemd 250+ user manager, `claude-codex autostart enable` installs a current-user login check. The running check targets a 120-second interval and checks healthy services using local metadata only; operating-system scheduling and sleep can delay checks. On macOS the agent requires a graphical user login and does not provide pre-login recovery. A successful manual `bridge stop` pauses recovery until `bridge start` or a new session starts the service again; `autostart disable` removes the login check without stopping running sessions. With a reviewed managed runtime, recovery reuses its saved TLS port, CA, and client key. If that port belongs to another process or the private identity is missing, recovery fails closed; it does not kill the other process or create a different identity. A process or computer restart interrupts active streams, and recovery does not replay them. Use `bridge start` or launch a session to restore an idle endpoint manually. [Operating-system login and network limits](OPERATIONS.md#login-recovery) still need real-host validation.
 
 On macOS, a healthy login check also attempts to restore a missing quota watcher
 when an existing monitor lock has no observed conflict and the monitor's

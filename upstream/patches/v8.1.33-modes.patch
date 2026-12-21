@@ -1,0 +1,237 @@
+diff --git a/internal/runtime/executor/codex_bridge_modes.go b/internal/runtime/executor/codex_bridge_modes.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6d98975056acd7310625459eef8628c796d226c
+--- /dev/null
++++ b/internal/runtime/executor/codex_bridge_modes.go
+@@ -0,0 +1,100 @@
++package executor
++
++import (
++	"encoding/hex"
++	"net/http"
++	"net/url"
++
++	"github.com/MoeForge/moego/ojson"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
++)
++
++const bridgePersistentHeader = "X-HarnessLift-Persistent"
++
++type bridgeModeError struct{}
++
++func (bridgeModeError) Error() string {
++	return "Persistent requires a main GPT-6.3 Astra turn on the reviewed local Codex route. Start a new launch to switch modes."
++}
++func (bridgeModeError) StatusCode() int       { return http.StatusBadRequest }
++func (bridgeModeError) IsRequestScoped() bool { return true }
++
++// bridgePersistent prepares the SDK format for the authenticated origin, which
++// alone owns OAuth, the provider template and the original turn's deadline.
++// Only a verified local translator can take this path. Do not reinterpret a
++// native Responses request, or extend a budget by replaying a main turn.
++func bridgePersistent(opts cliproxyexecutor.Options, model, baseURL string, summary bool, doc *ojson.Doc) (string, error) {
++	markers := opts.Headers.Values(bridgePersistentHeader)
++	if opts.SourceFormat != sdktranslator.FormatClaude || len(markers) == 0 || summary {
++		return "", nil
++	}
++	if len(markers) != 1 || len(markers[0]) != 35 || markers[0][:3] != "v1-" {
++		return "", bridgeModeError{}
++	}
++	if _, err := hex.DecodeString(markers[0][3:]); err != nil {
++		return "", bridgeModeError{}
++	}
++	if len(opts.Headers.Values("X-Claude-Code-Request-Class")) != 1 {
++		return "", bridgeModeError{}
++	}
++	switch opts.Headers.Get("X-Claude-Code-Request-Class") {
++	case "auxiliary", "subagent", "compaction", "classifier", "permission", "permission_check":
++		return "", nil
++	case "main":
++	default:
++		return "", bridgeModeError{}
++	}
++	target, err := url.Parse(baseURL)
++	if err != nil || target.Scheme != "https" || target.Hostname() != "127.0.0.1" || target.Port() == "" ||
++		target.EscapedPath() != "/bridge/origin/v1" || target.RawQuery != "" || target.ForceQuery || target.User != nil || target.Fragment != "" ||
++		model != "gpt-6.3-astra" || doc == nil || doc.Get("model").String() != model {
++		return "", bridgeModeError{}
++	}
++	tools := doc.Get("tools")
++	if tools.Exists() && !tools.IsArray() {
++		return "", bridgeModeError{}
++	}
++	for _, item := range doc.Get("input").Array() {
++		if item.Get("type").String() == "configuration_update" && item.Get("reasoning").Exists() {
++			return "", bridgeModeError{}
++		}
++	}
++	// Hosted clock is SDK-only. A user-defined function named clock is unrelated.
++	found := false
++	for _, t := range tools.Array() {
++		if t.Get("type").String() == "clock" {
++			found = true
++		}
++	}
++	if !found {
++		if !tools.Exists() {
++			if err := doc.SetRaw("tools", `[{"type":"clock"}]`); err != nil {
++				return "", bridgeModeError{}
++			}
++		} else if err := doc.SetRaw("tools.-1", `{"type":"clock"}`); err != nil {
++			return "", bridgeModeError{}
++		}
++	}
++	if doc.Get("reasoning.effort").Exists() {
++		if err := doc.Delete("reasoning.effort"); err != nil {
++			return "", bridgeModeError{}
++		}
++	}
++	if err := doc.Set("reasoning.experimental.persistent.deadline", "24h"); err != nil {
++		return "", bridgeModeError{}
++	}
++	return markers[0], nil
++}
++
++func setBridgeTurnScope(headers http.Header, scope string) {
++	headers.Del(bridgePersistentHeader)
++	if scope == "" {
++		return
++	}
++	// Avoid conflicting session aliases. This random value never identifies a
++	// user or an account and is stable only within one launcher invocation.
++	headers.Del("Session-Id")
++	headers.Del("Session_id")
++	headers.Set("X-Session-Id", scope)
++}
+diff --git a/internal/runtime/executor/codex_bridge_modes_test.go b/internal/runtime/executor/codex_bridge_modes_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..77681999ce6fe287e7aeb3e1d2921624f95228b5
+--- /dev/null
++++ b/internal/runtime/executor/codex_bridge_modes_test.go
+@@ -0,0 +1,125 @@
++package executor
++
++import (
++	"net/http"
++	"strings"
++	"testing"
++
++	"github.com/MoeForge/moego/ojson"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
++)
++
++const (
++	bridgeModel = "gpt-6.3-astra"
++	bridgeRoute = "https://127.0.0.1:12345/bridge/origin/v1"
++	bridgeScope = "v1-00112233445566778899aabbccddeeff"
++	bridgeInput = `{"model":"gpt-6.3-astra","input":[{"role":"user","content":"synthetic"}],"tools":[{"type":"function","name":"clock","parameters":{"type":"object"}}],"reasoning":{"effort":"high","summary":"auto"}}`
++)
++
++func bridgeOptions(class string) cliproxyexecutor.Options {
++	h := make(http.Header)
++	h.Set(bridgePersistentHeader, bridgeScope)
++	h.Set("X-Claude-Code-Request-Class", class)
++	return cliproxyexecutor.Options{Headers: h, SourceFormat: sdktranslator.FormatClaude}
++}
++
++func TestBridgePersistentGates(t *testing.T) {
++	for _, c := range []string{"auxiliary", "subagent", "compaction", "classifier", "permission", "permission_check"} {
++		d := ojson.NewDocString(bridgeInput)
++		if scope, err := bridgePersistent(bridgeOptions(c), bridgeModel, bridgeRoute, false, d); err != nil || scope != "" || string(d.Bytes()) != bridgeInput {
++			t.Fatal(c, err)
++		}
++	}
++	for _, variant := range []string{"plain", "summary", "responses", "empty", "unknown", "two", "bad", "short", "duplicate", "model", "wire", "remote", "credentials", "query", "update", "tools"} {
++		t.Run(variant, func(t *testing.T) {
++			d := ojson.NewDocString(bridgeInput)
++			opts, model, route := bridgeOptions("main"), bridgeModel, bridgeRoute
++			ignore := false
++			switch variant {
++			case "plain":
++				opts.Headers.Del(bridgePersistentHeader)
++				ignore = true
++			case "summary":
++				ignore = true
++			case "responses":
++				opts.SourceFormat = sdktranslator.FormatOpenAIResponse
++				ignore = true
++			case "empty":
++				opts.Headers.Del("X-Claude-Code-Request-Class")
++			case "unknown":
++				opts = bridgeOptions("unknown")
++			case "two":
++				opts.Headers.Add("X-Claude-Code-Request-Class", "main")
++			case "bad":
++				opts.Headers.Set(bridgePersistentHeader, "v1-"+strings.Repeat("g", 32))
++			case "short":
++				opts.Headers.Set(bridgePersistentHeader, "x")
++			case "duplicate":
++				opts.Headers.Add(bridgePersistentHeader, bridgeScope)
++			case "model":
++				model = "gpt-6.2-astra"
++			case "wire":
++				_ = d.Set("model", "gpt-6.2-astra")
++			case "remote":
++				route = "https://example.invalid/bridge/origin/v1"
++			case "credentials":
++				route = "https://invalid@127.0.0.1:12345/bridge/origin/v1"
++			case "query":
++				route += "?redirect"
++			case "update":
++				_ = d.SetRaw("input.-1", `{"type":"configuration_update","reasoning":{"effort":"max"}}`)
++			case "tools":
++				_ = d.SetRaw("tools", "{}")
++			}
++			before := string(d.Bytes())
++			scope, err := bridgePersistent(opts, model, route, variant == "summary", d)
++			if (err == nil) != ignore || scope != "" || string(d.Bytes()) != before {
++				t.Fatalf("invalid isolation, err=%v", err)
++			}
++		})
++	}
++}
++
++func TestBridgePersistentThroughOAuthPreparation(t *testing.T) {
++	d := ojson.NewDocString(bridgeInput)
++	for i := 0; i < 2; i++ {
++		scope, err := bridgePersistent(bridgeOptions("main"), bridgeModel, bridgeRoute, false, d)
++		if err != nil || scope != bridgeScope || d.Get("tools.#").Int() != 2 || d.Get("tools.1.type").String() != "clock" ||
++			d.Get("reasoning.effort").Exists() || d.Get("reasoning.experimental.persistent.deadline").String() != "24h" {
++			t.Fatal("invalid SDK request", err)
++		}
++	}
++	h := bridgeOptions("main").Headers
++	h.Set("Session-Id", "other")
++	h.Set("Session_id", "other")
++	setBridgeTurnScope(h, bridgeScope)
++	if h.Get("X-Session-Id") != bridgeScope || h.Get("Session-Id") != "" || h.Get("Session_id") != "" || h.Get(bridgePersistentHeader) != "" {
++		t.Fatal("scope aliases survived")
++	}
++	exec := NewCodexWebsocketsExecutor(&config.Config{})
++	var deadlines []string
++	for i := 0; i < 2; i++ {
++		if i == 1 {
++			_ = d.SetRaw("input.-1", `{"type":"function_call","name":"clock","call_id":"call_demo","arguments":"{}"}`)
++			_ = d.SetRaw("input.-1", `{"type":"function_call_output","call_id":"call_demo","output":"fixture"}`)
++		}
++		req := cliproxyexecutor.Request{Model: bridgeModel, Payload: d.Bytes()}
++		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, OriginalRequest: req.Payload, Headers: h}
++		result, err := exec.prepareCodexWebsocketStream(t.Context(), codexOAuthTestAuth("https://example.invalid"), req, opts)
++		if err != nil {
++			t.Fatal(err)
++		}
++		body := ojson.ParseBytes(result.clientBody)
++		if body.Get("reasoning.experimental.persistent").Exists() || body.Get("reasoning.effort").String() != "disabled" ||
++			body.Get("tools.#").Int() != 1 || body.Get("tools.0.type").String() != "function" || strings.Count(body.Raw, "The task deadline is ") != 1 {
++			t.Fatal("unexpected prepared OAuth request")
++		}
++		_, suffix, _ := strings.Cut(body.Raw, "The task deadline is ")
++		deadlines = append(deadlines, strings.SplitN(suffix, "\"", 2)[0])
++	}
++	if deadlines[0] == "" || deadlines[0] != deadlines[1] {
++		t.Fatal("tool continuation changed the deadline")
++	}
++}

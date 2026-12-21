@@ -181,6 +181,8 @@ def main():
     parser.add_argument("--verdict", choices=("allow", "deny"), required=True)
     parser.add_argument("--route", choices=("subscription", "api"), default="subscription")
     parser.add_argument("--deny-rule", action="store_true")
+    parser.add_argument("--server-unavailable", action="store_true",
+                        help="Check a server-review request without any synthetic approval")
     parser.add_argument("--proxy-binary", type=Path)
     parser.add_argument("--origin-binary", type=Path)
     args = parser.parse_args()
@@ -225,9 +227,13 @@ def main():
                 CLAUDE_CODE_MAX_RETRIES="2",
                 HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9",
                 ALL_PROXY="http://127.0.0.1:9", NO_PROXY="127.0.0.1,localhost")
+            # Pin each classifier control independently of the sunset date.
+            # The date-sensitive launcher default has separate unit coverage.
+            environment["CLAUDE_CODE_AUTO_MODE_SERVER"] = "1" if args.server_unavailable else "0"
             with patch.dict(os.environ, environment, clear=True):
                 environment = launcher.claude_environment(port, key, MAIN, args.route, available_models={MAIN, REVIEW})
-            verify(environment["CLAUDE_CODE_AUTO_MODE_SERVER"] == "0", "The route did not select native client review")
+            verify(environment["CLAUDE_CODE_AUTO_MODE_SERVER"] == ("1" if args.server_unavailable else "0"),
+                   "The launcher changed the selected review configuration")
             if os.name == "nt" and shutil.which("git"):
                 git = Path(shutil.which("git")).resolve()
                 candidates = [parent / "bin/bash.exe" for parent in git.parents]
@@ -245,6 +251,11 @@ def main():
                 "classifier_requests": reviews, "tool_result_seen": server.tool_result_seen,
                 "tool_result_error": server.tool_result_error, "tool_error_hints": sorted(server.tool_error_hints),
                 "owned_effect_count": len(effects)}), flush=True)
+            if args.server_unavailable:
+                verify(server.models.count(MAIN) >= 1, "No synthetic main turn reached the missing-review control")
+                verify(not effects and not list(work.iterdir()), "An unreviewed action was allowed")
+                print(json.dumps({"synthetic_only": True, "missing_review_no_effects": True}))
+                return
             verify(run.returncode == 0, "The native auto-mode client exited with an error")
             try:
                 result = json.loads(run.stdout)

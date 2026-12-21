@@ -23,6 +23,7 @@ from unittest.mock import patch
 from live_compare_translators import stream
 from probe_tls_initialization import tls_failure_metadata
 import api_profile
+import accounts
 import process_identity
 import launcher
 import rolling_runtime
@@ -319,6 +320,13 @@ def main():
                                     if label in text: classifications.add(label)
                             raise AssertionError("Origin never admitted request: " + ", ".join(sorted(classifications)))
                         admitted_at = time.monotonic()
+                        try:
+                            accounts.hold_account_admission(root)
+                        except RuntimeError as error:
+                            assert "active" in str(error)
+                        else:
+                            raise AssertionError("Account switch admitted during an active stream")
+                        assert not accounts.account_hold_path(root).exists()
                         try: rolling_runtime.stop(root)
                         except RuntimeError as error: assert "active" in str(error)
                         else: raise AssertionError("Stopped an active stream")

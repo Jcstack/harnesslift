@@ -1,0 +1,514 @@
+diff --git a/sdk/api/handlers/bridge_retry_advice_test.go b/sdk/api/handlers/bridge_retry_advice_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa9ca7babe0735c302d78184db549046a2c523d0
+--- /dev/null
++++ b/sdk/api/handlers/bridge_retry_advice_test.go
+@@ -0,0 +1,30 @@
++package handlers
++
++import (
++	"fmt"
++	"net/http"
++	"testing"
++)
++
++type bridgeAdviceFixture struct{}
++
++func (bridgeAdviceFixture) Error() string { return "fixture" }
++func (bridgeAdviceFixture) BridgeRetryHeaders() http.Header {
++	return http.Header{"X-Should-Retry": {"false"}, "Retry-After": {"12"}, "Set-Cookie": {"private"}}
++}
++
++type bridgePoolFixture struct{ bridgeAdviceFixture }
++
++func (bridgePoolFixture) SafeResponseHeaders() http.Header { return http.Header{"Retry-After": {"54"}} }
++func TestBridgeRetryAdviceFiltersPrivateAndRespectsPool(t *testing.T) {
++	for _, test := range []struct {
++		cause error
++		wait  string
++	}{{bridgeAdviceFixture{}, "12"}, {bridgePoolFixture{}, ""}} {
++		h := http.Header{}
++		ApplyBridgeRetryAdvice(h, fmt.Errorf("wrapped: %w", test.cause))
++		if h.Get("Retry-After") != test.wait || h.Get("X-Should-Retry") != "false" || h.Get("Set-Cookie") != "" {
++			t.Fatal("unsafe retry controls")
++		}
++	}
++}
+diff --git a/sdk/api/handlers/claude/code_handlers.go b/sdk/api/handlers/claude/code_handlers.go
+index 296f8c76a35356f07fe2a2cd7eb617b3c22e7f1a..e1443e4f41114d7c5b5bd4ebc9adba80c4915161 100644
+--- a/sdk/api/handlers/claude/code_handlers.go
++++ b/sdk/api/handlers/claude/code_handlers.go
+@@ -87,6 +87,15 @@ func (h *ClaudeCodeAPIHandler) ClaudeMessages(c *gin.Context) {
+ 
+ 	// Decode claude-fable-5-dd-<reversed> model IDs back to the real model name for routing.
+ 	rawJSON = rewriteClaudeDDModelInBody(rawJSON)
++	rawJSON, err = handlers.ResolveClaudeMidConversationEffort(rawJSON)
++	if err != nil {
++		c.JSON(http.StatusBadRequest, handlers.ErrorResponse{Error: handlers.ErrorDetail{
++			Message: "Could not apply the mid-conversation reasoning setting. Check the effort directive and try again.",
++			Type:    "invalid_request_error",
++		}})
++		return
++	}
++	handlers.MarkClaudeRequestedEffort(c, rawJSON)
+ 
+ 	// Check if the client requested a streaming response.
+ 	streamResult := ojson.GetBytesNoCopy(rawJSON, "stream")
+@@ -645,6 +654,9 @@ func hasResponseBody(err error) bool {
+ }
+ 
+ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.ErrorMessage) {
++	if handlers.ProtectClaudeEffortError(c, msg) {
++		return
++	}
+ 	rawStatus := http.StatusInternalServerError
+ 	var errCause error
+ 	if msg != nil {
+@@ -654,6 +666,7 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
+ 		errCause = msg.Error
+ 	}
+ 	status, statusOverridden := h.ResolveCooldownStatusCode(rawStatus, errCause)
++	handlers.ApplyBridgeRetryAdvice(c.Writer.Header(), errCause)
+ 	if msg != nil && msg.DirectResponse && !statusOverridden {
+ 		for key, values := range handlers.FilterUpstreamHeaders(msg.Headers) {
+ 			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
+@@ -756,7 +769,7 @@ func claudeErrorDetailFromText(status int, errText string) (string, string) {
+ 		if err := json.Unmarshal([]byte(message), &payload); err == nil {
+ 			if e, ok := payload["error"].(map[string]any); ok {
+ 				if t, ok := e["type"].(string); ok && strings.TrimSpace(t) != "" {
+-					errType = strings.TrimSpace(t)
++					errType = claudeCompatibleUpstreamErrorType(status, strings.TrimSpace(t))
+ 				}
+ 				if m, ok := e["message"].(string); ok && strings.TrimSpace(m) != "" {
+ 					message = strings.TrimSpace(m)
+@@ -765,7 +778,7 @@ func claudeErrorDetailFromText(status int, errText string) (string, string) {
+ 				}
+ 			} else {
+ 				if t, ok := payload["type"].(string); ok && strings.TrimSpace(t) != "" && strings.TrimSpace(t) != "error" {
+-					errType = strings.TrimSpace(t)
++					errType = claudeCompatibleUpstreamErrorType(status, strings.TrimSpace(t))
+ 				}
+ 				if m, ok := payload["message"].(string); ok && strings.TrimSpace(m) != "" {
+ 					message = strings.TrimSpace(m)
+@@ -868,3 +881,15 @@ func appendClaudeAPIResponse(c *gin.Context, data []byte) {
+ 	}
+ 	c.Set("API_RESPONSE", bytes.Clone(data))
+ }
++
++// OpenAI server error names are not Claude Messages error discriminators.
++// Keep the status-derived Claude category so the caller can apply its own
++// retry policy. Future unknown types and genuine Claude categories stay intact.
++func claudeCompatibleUpstreamErrorType(status int, upstreamType string) string {
++	switch upstreamType {
++	case "server_error", "service_unavailable_error":
++		return claudeErrorTypeFromStatus(status)
++	default:
++		return upstreamType
++	}
++}
+diff --git a/sdk/api/handlers/claude/code_handlers_error_test.go b/sdk/api/handlers/claude/code_handlers_error_test.go
+index baa1c73b1d600e0b04c159bc472a4600741c4807..e8cd847da5060bfd4eaff7bcf71fe8710fc0e884 100644
+--- a/sdk/api/handlers/claude/code_handlers_error_test.go
++++ b/sdk/api/handlers/claude/code_handlers_error_test.go
+@@ -1031,3 +1031,32 @@ func TestClaudeErrorNormalizesGoogleTokenExceededToPromptIsTooLong(t *testing.T)
+ 		}
+ 	})
+ }
++
++func TestBridgeClaudeForeignServerErrorUsesNativeCategory(t *testing.T) {
++	for _, tc := range []struct {
++		status        int
++		foreign, want string
++	}{
++		{408, "server_error", "timeout_error"},
++		{502, "server_error", "api_error"},
++		{503, "service_unavailable_error", "api_error"},
++		{429, "server_error", "rate_limit_error"},
++		{401, "server_error", "authentication_error"},
++		{403, "permission_error", "permission_error"},
++		{529, "overloaded_error", "overloaded_error"},
++		{500, "future_error", "future_error"},
++	} {
++		for _, nested := range []bool{false, true} {
++			var body string
++			if nested {
++				body = `{"error":{"type":"` + tc.foreign + `","message":"synthetic diagnostic"}}`
++			} else {
++				body = `{"type":"` + tc.foreign + `","message":"synthetic diagnostic"}`
++			}
++			got, message := claudeErrorDetailFromText(tc.status, body)
++			if got != tc.want || message != "synthetic diagnostic" {
++				t.Fatal("foreign error mapping changed its native category or message")
++			}
++		}
++	}
++}
+diff --git a/sdk/api/handlers/claude_effort_guard.go b/sdk/api/handlers/claude_effort_guard.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c4de158861ae37443ec8c1b7596d0c50d591430
+--- /dev/null
++++ b/sdk/api/handlers/claude_effort_guard.go
+@@ -0,0 +1,87 @@
++package handlers
++
++import (
++	"errors"
++	"github.com/MoeForge/moego/ojson"
++	"net/http"
++	"regexp"
++	"strings"
++
++	"github.com/gin-gonic/gin"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
++)
++
++const bridgeClaudeEffortKey = "bridge.explicit_claude_effort"
++
++// MarkClaudeRequestedEffort marks only an explicit Claude Messages effort.
++// The message body is never stored in the context or logged by this guard.
++func MarkClaudeRequestedEffort(c *gin.Context, raw []byte) {
++	explicit := func(value ojson.Result) bool {
++		return value.Type == ojson.String && strings.TrimSpace(value.String()) != ""
++	}
++	if explicit(ojson.GetBytes(raw, "output_config.effort")) {
++		c.Set(bridgeClaudeEffortKey, true)
++		return
++	}
++	ojson.GetBytes(raw, "messages").ForEach(func(_, message ojson.Result) bool {
++		if message.Get("role").String() == "system" && explicit(message.Get("output_config.effort")) {
++			c.Set(bridgeClaudeEffortKey, true)
++			return false
++		}
++		return true
++	})
++}
++
++var bridgeMidEffortExtra = regexp.MustCompile(`\bmessages\.[0-9]+\.output_config(?:\.effort)?:\s*extra inputs are not permitted\b`)
++
++func isClaudeEffortRejection(text string) bool {
++	text = strings.ToLower(strings.TrimSpace(text))
++	return bridgeMidEffortExtra.MatchString(text) ||
++		strings.Contains(text, "output_config.effort requires a model that supports per-turn effort") ||
++		(strings.Contains(text, "output_config.effort") && strings.Contains(text, "extra inputs are not permitted")) ||
++		strings.Contains(text, "does not support the effort parameter") ||
++		strings.Contains(text, "doesn't support the effort parameter") ||
++		(strings.HasPrefix(text, "unexpected value(s)") && strings.Contains(text, "anthropic-beta") &&
++			strings.Contains(text, "effort-2025-11-24"))
++}
++
++// Protect an explicitly requested reasoning level from Claude's automatic
++// retry without effort. This applies only before HTTP headers are committed.
++func ProtectClaudeEffortError(c *gin.Context, msg *interfaces.ErrorMessage) bool {
++	if !c.GetBool(bridgeClaudeEffortKey) || c.Writer.Written() || msg == nil || msg.StatusCode != http.StatusBadRequest {
++		return false
++	}
++	var samples []string
++	if msg.Error != nil {
++		samples = append(samples, msg.Error.Error())
++		var provider interface{ ResponseBody() []byte }
++		if errors.As(msg.Error, &provider) && provider != nil {
++			samples = append(samples, string(provider.ResponseBody()))
++		}
++	}
++	if msg.DirectResponse && len(msg.Body) <= 65536 {
++		samples = append(samples, string(msg.Body))
++	}
++	matched := false
++	for _, sample := range samples {
++		if len(sample) > 65536 {
++			continue
++		}
++		if ojson.Valid(sample) {
++			sample = ojson.Get(sample, "error.message").String()
++		}
++		if isClaudeEffortRejection(sample) {
++			matched = true
++			break
++		}
++	}
++	if !matched {
++		return false
++	}
++	c.Header("x-should-retry", "false")
++	c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{
++		"type":    "invalid_request_error",
++		"message": "The requested reasoning setting was rejected. Choose another level with /effort; this request was not downgraded.",
++	}})
++	return true
++}
+diff --git a/sdk/api/handlers/claude_mid_effort.go b/sdk/api/handlers/claude_mid_effort.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a27278d1b591b06e96eb9713d63cbfee364fac72
+--- /dev/null
++++ b/sdk/api/handlers/claude_mid_effort.go
+@@ -0,0 +1,83 @@
++package handlers
++
++import (
++	"errors"
++	"github.com/MoeForge/moego/ojson"
++	"strings"
++)
++
++// bridgeHasNewUserInput excludes a continuation containing only tool results.
++// Unknown non-tool content remains new input so later attachment types work.
++func bridgeHasNewUserInput(message ojson.Result) bool {
++	content := message.Get("content")
++	if content.Type == ojson.String {
++		return strings.TrimSpace(content.String()) != ""
++	}
++	if !content.IsArray() {
++		return false
++	}
++	for _, block := range content.Array() {
++		kind := block.Get("type").String()
++		if kind == "text" {
++			if strings.TrimSpace(block.Get("text").String()) != "" {
++				return true
++			}
++		} else if kind != "" && kind != "tool_result" {
++			return true
++		}
++	}
++	return false
++}
++
++// ResolveClaudeMidConversationEffort determines which user-requested level is
++// in effect for the current turn. It never mutates conversation history: a
++// directive following a fresh user input applies immediately; one placed
++// elsewhere waits for the next user input that is not solely tool results.
++// The downstream Responses request only exposes one reasoning level, so apply
++// that effective level to the request-level field before translation.
++func ResolveClaudeMidConversationEffort(raw []byte) ([]byte, error) {
++	messages := ojson.GetBytes(raw, "messages")
++	if !messages.IsArray() {
++		return raw, nil
++	}
++	var effective, pending string
++	followsNewUser := false
++	for _, message := range messages.Array() {
++		switch message.Get("role").String() {
++		case "user":
++			followsNewUser = bridgeHasNewUserInput(message)
++			if followsNewUser && pending != "" {
++				effective, pending = pending, ""
++			}
++		case "system":
++			effort := message.Get("output_config.effort")
++			if !effort.Exists() || effort.Type == ojson.Null {
++				continue
++			}
++			if effort.Type != ojson.String || strings.TrimSpace(effort.String()) == "" ||
++				message.Get("clear_at").String() == "next_user_message" {
++				return nil, errors.New("invalid mid-conversation reasoning setting")
++			}
++			level := strings.TrimSpace(effort.String())
++			if followsNewUser {
++				effective, pending = level, ""
++			} else {
++				pending = level
++			}
++		default:
++			followsNewUser = false
++		}
++	}
++	if effective == "" {
++		return raw, nil
++	}
++	outputConfig := ojson.GetBytes(raw, "output_config")
++	if outputConfig.Exists() && outputConfig.Type != ojson.Null && !outputConfig.IsObject() {
++		return nil, errors.New("invalid request reasoning settings")
++	}
++	updated, err := ojson.SetBytes(raw, "output_config.effort", effective)
++	if err != nil {
++		return nil, errors.New("could not apply mid-conversation reasoning setting")
++	}
++	return updated, nil
++}
+diff --git a/sdk/api/handlers/handlers_errors.go b/sdk/api/handlers/handlers_errors.go
+index 68fab5c3e839fdbd6556b96ff25975544437d460..bae779d367d8a2bc39f90af8bfe148078021d85a 100644
+--- a/sdk/api/handlers/handlers_errors.go
++++ b/sdk/api/handlers/handlers_errors.go
+@@ -169,6 +169,7 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
+ 		errCause = msg.Error
+ 	}
+ 	status, statusOverridden := h.ResolveCooldownStatusCode(status, errCause)
++	ApplyBridgeRetryAdvice(c.Writer.Header(), errCause)
+ 	if msg != nil && msg.DirectResponse && !statusOverridden {
+ 		h.writeDirectErrorResponse(c, status, msg)
+ 		return
+@@ -309,3 +310,22 @@ func (h *BaseAPIHandler) LoggingAPIResponseError(ctx context.Context, err *inter
+ 		}
+ 	}
+ }
++
++// ApplyBridgeRetryAdvice retains only two validated controls owned by the
++// Codex executor. Pool cooldowns outrank individual credential deadlines.
++func ApplyBridgeRetryAdvice(headers http.Header, err error) {
++	var provider interface{ BridgeRetryHeaders() http.Header }
++	if !errors.As(err, &provider) || provider == nil {
++		return
++	}
++	advice := provider.BridgeRetryHeaders()
++	if value := advice.Get("X-Should-Retry"); value == "false" || value == "true" {
++		headers.Set("X-Should-Retry", value)
++	}
++	if coreauth.HasTrustedRetryDeadline(err) {
++		return
++	}
++	if value := advice.Get("Retry-After"); value != "" && headers.Get("Retry-After") == "" {
++		headers.Set("Retry-After", value)
++	}
++}
+diff --git a/sdk/cliproxy/service_bridge_version_test.go b/sdk/cliproxy/service_bridge_version_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..30c06df744d48ae6d34074e575de94dea6d87dfc
+--- /dev/null
++++ b/sdk/cliproxy/service_bridge_version_test.go
+@@ -0,0 +1,76 @@
++package cliproxy
++
++import (
++	"context"
++	"testing"
++	"time"
++)
++
++func TestBridgeProviderVersionLifecycle(t *testing.T) {
++	ticks := make(chan time.Time)
++	checks := make(chan string)
++	available := make(chan bool)
++	started := make(chan context.Context, 4)
++	ctx, cancel := context.WithCancel(t.Context())
++	defer cancel()
++	exit := make(chan struct{})
++	go func() {
++		defer close(exit)
++		runVersionProviders(ctx, ticks, func(name string) bool {
++			select {
++			case checks <- name:
++			case <-ctx.Done():
++				return false
++			}
++			select {
++			case v := <-available:
++				return v
++			case <-ctx.Done():
++				return false
++			}
++		}, func(run context.Context, name string) { started <- run })
++	}()
++	cycle := func(antigravity, xai bool) {
++		t.Helper()
++		for _, p := range []string{"antigravity", "xai"} {
++			if <-checks != p {
++				t.Fatal("unexpected provider")
++			}
++			if p == "xai" {
++				available <- xai
++			} else {
++				available <- antigravity
++			}
++		}
++		ticks <- time.Now()
++	}
++	cycle(false, false)
++	if len(started) != 0 {
++		t.Fatal("unused provider contacted")
++	}
++	cycle(true, false)
++	first := <-started
++	cycle(true, true)
++	second := <-started
++	if len(started) != 0 || first.Err() != nil || second.Err() != nil {
++		t.Fatal("duplicate worker")
++	}
++	cycle(false, true)
++	if first.Err() == nil || second.Err() != nil {
++		t.Fatal("removed provider still active")
++	}
++	cycle(true, true)
++	third := <-started
++	if third.Err() != nil {
++		t.Fatal("did not restore removed provider")
++	}
++	cancel()
++	select {
++	case <-exit:
++	case <-time.After(time.Second):
++		t.Fatal("shutdown stuck")
++	}
++	if second.Err() == nil || third.Err() == nil {
++		t.Fatal("service did not cancel version updates")
++	}
++}
+diff --git a/sdk/cliproxy/service_lifecycle.go b/sdk/cliproxy/service_lifecycle.go
+index 62e000c48bc7da654fe19aab7dadfbe8736a1605..f0f1d228b2f19f143ee2025b2995257cd872c3e9 100644
+--- a/sdk/cliproxy/service_lifecycle.go
++++ b/sdk/cliproxy/service_lifecycle.go
+@@ -465,6 +465,18 @@ func (s *Service) startModelCatalogUpdaters(ctx context.Context) {
+ 		registry.StartModelCatalogUpdatersWithProxyProvider(ctx, cfg.Models, cfg.Home.Enabled, s.currentProxyURL)
+ 		proxyURL = cfg.ProxyURL
+ 	}
++	if os.Getenv("HARNESSLIFT_LIMIT_PROVIDER_UPDATES") == "1" {
++		// A dedicated bridge normally has neither of these providers.
++		// Leave the default SDK behavior and model catalog policy untouched.
++		go trackVersionProviders(ctx, s.coreManager.HasProviderAuth, func(run context.Context, provider string) {
++			if provider == "xai" {
++				executor.StartXAIVersionUpdater(run, s.currentProxyURL())
++			} else {
++				sdkAuth.StartAntigravityVersionUpdaterWithProxyProvider(run, s.currentProxyURL)
++			}
++		})
++		return
++	}
+ 	executor.StartXAIVersionUpdater(ctx, proxyURL)
+ 	sdkAuth.StartAntigravityVersionUpdaterWithProxyProvider(ctx, s.currentProxyURL)
+ }
+@@ -476,3 +488,46 @@ func (s *Service) currentProxyURL() string {
+ 	}
+ 	return cfg.ProxyURL
+ }
++
++// Re-evaluate availability after dynamic credential updates. Start the normal
++// upstream refresher on the first enabled account and cancel it on removal.
++// Only the provider name and availability bit cross this boundary.
++func trackVersionProviders(ctx context.Context, enabled func(string) bool, start func(context.Context, string)) {
++	timer := time.NewTicker(time.Second)
++	defer timer.Stop()
++	runVersionProviders(ctx, timer.C, enabled, start)
++}
++
++func runVersionProviders(ctx context.Context, ticks <-chan time.Time, enabled func(string) bool, start func(context.Context, string)) {
++	running := map[string]context.CancelFunc{}
++	defer func() {
++		for _, cancel := range running {
++			cancel()
++		}
++	}()
++	for ctx.Err() == nil {
++		for _, provider := range []string{"antigravity", "xai"} {
++			cancel := running[provider]
++			if !enabled(provider) {
++				if cancel != nil {
++					cancel()
++					delete(running, provider)
++				}
++				continue
++			}
++			if cancel == nil {
++				run, stop := context.WithCancel(ctx)
++				running[provider] = stop
++				start(run, provider)
++			}
++		}
++		select {
++		case <-ctx.Done():
++			return
++		case _, open := <-ticks:
++			if !open {
++				return
++			}
++		}
++	}
++}

@@ -1,4 +1,29 @@
-# Experimental tool-contract guard
+# Tool contracts in the Messages translator
+
+## Reviewed v8.1.33 subset
+
+The [current translator](upstream/patches/v8.1.33-messages.patch) binds a
+strict local function to its original and translated names and visible
+schema, including deferred definitions. It rejects duplicate fields,
+a changed normalized schema, unsupported keywords, ambiguous names and
+policies that exclude direct invocation. Supported strict inputs are closed
+objects with required properties, typed arrays, scalar types and bounded
+string enums. Nested schemas are limited to 24 levels. Search tools retain
+their own contract. The bridge cannot emulate Anthropic's programmatic
+caller or guarantee example delivery.
+
+For strict requests the stream gate checks IDs, output indexes, partial
+arguments, completed items and the final response before releasing calls.
+Its function-event accounting is capped at 4 MiB and 128 calls per request.
+Missing or contradictory terminal data and invalid values fail closed.
+The [contract probe](tests/probe_tool_contract.py) checks invalid synthetic
+output and the [parallel fixture](tests/probe_parallel_stream.py) counts
+owned effects during interruptions. These fixtures cannot establish
+aggregate process limits, provider-side effects or live plugin identity.
+Ordinary requests keep the existing incomplete-tool guards. No account
+or permission is granted by the validation step.
+
+## Earlier candidate
 
 The candidate in [tool-contract-guard-candidate.patch](upstream/patches/tool-contract-guard-candidate.patch)
 is **not activated**, is not part of the selected runtime's source lock, and

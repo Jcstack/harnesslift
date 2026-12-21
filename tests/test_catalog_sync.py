@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import accounts
 import api_profile
+import bridge_models
 import launcher
 import rolling_runtime
 import runtime_bundle
@@ -55,7 +56,8 @@ class CatalogSyncTests(unittest.TestCase):
             def call(self, *_args): return {"models": [{"id": MODEL}]}
 
         local = [{"name": "one.json", "fingerprint": "fixture-a", "record": {"disabled": False}}]
-        result = SimpleNamespace(stdout=json.dumps({MODEL: SPEC}))
+        snapshot = bridge_models.catalog_snapshot({MODEL: SPEC})
+        result = SimpleNamespace(stdout=json.dumps(snapshot))
         with tempfile.TemporaryDirectory() as temporary, \
                 patch.object(accounts, "local_accounts", return_value=local), \
                 patch.object(launcher, "state_is_live", return_value=True), \
@@ -63,11 +65,16 @@ class CatalogSyncTests(unittest.TestCase):
                 patch.object(accounts, "request_json", return_value={"models": [{"slug": MODEL, **SPEC}]}), \
                 patch.object(accounts.subprocess, "run", return_value=result):
             root = Path(temporary)
-            self.assertEqual(accounts.selected_catalog(root, Manager()), {MODEL: SPEC})
+            self.assertEqual(accounts.selected_catalog(root, Manager()), snapshot)
+            for changed in ({"input_modalities": ["text", "image"]}, {"auto_compact_window": 700000},
+                            {"multi_agent_reasoning_effort": "high"}, {"supported_reasoning_levels": []}):
+                result.stdout = json.dumps({MODEL: {**snapshot[MODEL], **changed}})
+                with self.assertRaisesRegex(RuntimeError, "inconsistent"):
+                    accounts.selected_catalog(root, Manager())
             result.stdout = json.dumps({"gpt-unknown-sol": SPEC})
             with self.assertRaisesRegex(RuntimeError, "inconsistent"):
                 accounts.selected_catalog(root, Manager())
-            result.stdout = json.dumps({MODEL: SPEC})
+            result.stdout = json.dumps(snapshot)
             with patch.object(accounts, "local_accounts", side_effect=[local, [
                     {"name": "one.json", "fingerprint": "fixture-b", "record": {"disabled": False}}]]):
                 with self.assertRaisesRegex(RuntimeError, "inconsistent"):

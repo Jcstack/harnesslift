@@ -513,12 +513,205 @@ def windows_watch(root: Path) -> int:
     return 0
 
 
+def windows_proxy_category(*, automatic: bool, pac: bool, proxy: str, bypass: str) -> str:
+    """Report only the policy class. Never resolve or print a PAC URL."""
+    if pac:
+        return "pac_requires_manual_configuration"
+    if automatic:
+        return "auto_detection_requires_manual_configuration"
+    if not proxy.strip():
+        return "no_explicit_system_proxy"
+    if bypass.strip():
+        return "system_bypass_requires_manual_configuration"
+    entries = [part.strip().lower() for part in proxy.split(";") if part.strip()]
+    if entries and all(item.startswith(("socks=", "socks4=", "socks5=", "socks://", "socks5://")) for item in entries):
+        return "socks_only_requires_manual_configuration"
+    return "system_proxy_not_inherited"
+
+
+def windows_login_network() -> str:
+    if os.name != "nt":
+        return "unavailable"
+    import ctypes
+    from ctypes import wintypes
+
+    class ProxyConfig(ctypes.Structure):
+        _fields_ = [("detect", wintypes.BOOL), ("pac", ctypes.c_void_p),
+                    ("proxy", ctypes.c_void_p), ("bypass", ctypes.c_void_p)]
+
+    try:
+        get = ctypes.WinDLL("winhttp").WinHttpGetIEProxyConfigForCurrentUser
+        get.argtypes = (ctypes.POINTER(ProxyConfig),)
+        get.restype = wintypes.BOOL
+        free = ctypes.WinDLL("kernel32").GlobalFree
+        free.argtypes = (ctypes.c_void_p,)
+        free.restype = ctypes.c_void_p
+        value = ProxyConfig()
+        if not get(ctypes.byref(value)):
+            return "unavailable"
+        try:
+            return windows_proxy_category(automatic=bool(value.detect), pac=bool(value.pac),
+                proxy=ctypes.wstring_at(value.proxy) if value.proxy else "",
+                bypass=ctypes.wstring_at(value.bypass) if value.bypass else "")
+        finally:
+            for pointer in (value.pac, value.proxy, value.bypass):
+                if pointer:
+                    free(pointer)
+    except (OSError, AttributeError, ValueError):
+        return "unavailable"
+
+
+def linux_unit(root: Path) -> Path:
+    home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    if not home.is_absolute() or home.is_symlink() or (home / "systemd").is_symlink():
+        raise RuntimeError("Unsafe user configuration directory")
+    folder = home / "systemd" / "user"
+    if folder.is_symlink():
+        raise RuntimeError("User unit directory must not be a symlink")
+    return folder / (label(root) + ".service")
+
+
+def linux_definition(root: Path, python: str | None = None) -> bytes:
+    def quote(value):
+        if not value or any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise RuntimeError("Unsupported character in a user service path")
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
+
+    python = python or python_command()
+    if not root.is_absolute() or not Path(python).is_absolute():
+        raise RuntimeError("Autostart requires absolute paths")
+    command = " ".join(quote(v) for v in (python, "-I", "-B", str(root / "autostart.py"),
+                                           "watch-user", "--root", str(root)))
+    # ExitType=cgroup keeps long-lived bridge children managed if their
+    # watcher exits. Disabling login recovery never stops the service unit.
+    return ("[Unit]\nDescription=HarnessLift user login recovery\n\n"
+            "[Service]\nType=exec\nExitType=cgroup\nUMask=0077\n"
+            "StandardInput=null\nStandardOutput=null\nStandardError=null\n"
+            f"ExecStart={command}\n\n[Install]\nWantedBy=default.target\n").encode()
+
+
+def linux_is_ours(root: Path) -> bool:
+    path = linux_unit(root)
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > 65536:
+        return False
+    if path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o022:
+        return False
+    content = path.read_bytes()
+    # Match every byte apart from the absolute interpreter chosen at enable.
+    line = re.search(rb'^ExecStart="((?:[^"\\]|\\.)*)"', content, re.M)
+    if not line:
+        return False
+    try:
+        python = re.sub(r'\\(["\\\\])', r'\1', line[1].decode()).replace("%%", "%").replace("$$", "$")
+        return content == linux_definition(root, python)
+    except (UnicodeError, RuntimeError):
+        return False
+
+
+def systemctl(*args: str) -> subprocess.CompletedProcess:
+    executable = next((path for path in ("/usr/bin/systemctl", "/bin/systemctl") if Path(path).is_file()), None)
+    if not executable:
+        raise RuntimeError("Linux login recovery requires systemd 250+ and a user manager")
+    env = {name: os.environ[name] for name in ("HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+                                               "XDG_CONFIG_HOME", "LANG") if name in os.environ}
+    env.update(PATH="/usr/bin:/bin", LC_ALL="C", SYSTEMD_PAGER="cat")
+    try:
+        return subprocess.run([executable, "--user", "--no-pager", "--no-ask-password", *args],
+            env=env, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("The systemd user manager did not respond") from None
+
+
+def linux_enabled(root: Path) -> bool:
+    marker = root / "runtime" / "user-login.enabled"
+    return (marker.is_file() and not marker.is_symlink() and marker.stat().st_size < 256
+            and marker.read_bytes() == (label(root) + "\n").encode() and linux_is_ours(root))
+
+
+def enable_linux(root: Path) -> None:
+    version = systemctl("--version")
+    match = re.match(rb"systemd (\d+)\b", version.stdout)
+    if version.returncode or not match or int(match[1]) < 250:
+        raise RuntimeError("Linux login recovery requires systemd 250+")
+    with operation_lock(root):
+        path = linux_unit(root)
+        marker = root / "runtime" / "user-login.enabled"
+        if marker.is_symlink() or (path.exists() or path.is_symlink()) and not linux_is_ours(root):
+            raise RuntimeError("An unrelated entry uses the user service path")
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        created = not path.exists()
+        if created:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(linux_definition(root))
+        try:
+            if systemctl("daemon-reload").returncode:
+                raise RuntimeError("No active systemd user manager. Run from the login session")
+            location = systemctl("show", "--property=FragmentPath", "--value", path.name)
+            overrides = systemctl("show", "--property=DropInPaths", "--value", path.name)
+            if (location.returncode or location.stdout.strip() != os.fsencode(path)
+                    or overrides.returncode or overrides.stdout.strip()):
+                raise RuntimeError("An unexpected systemd fragment or override changes this user service")
+            if systemctl("enable", "--now", path.name).returncode:
+                raise RuntimeError("Could not enable the user service")
+            api_profile.write_private(marker, label(root) + "\n")
+            unpause(root)
+        except BaseException:
+            if created:
+                marker.unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
+            raise
+
+
+def disable_linux(root: Path) -> None:
+    path = linux_unit(root)
+    if not path.exists() and not path.is_symlink():
+        return
+    if not linux_is_ours(root):
+        raise RuntimeError("Unrelated systemd user service")
+    if systemctl("disable", path.name).returncode:
+        raise RuntimeError("Could not disable the systemd user service")
+    (root / "runtime" / "user-login.enabled").unlink(missing_ok=True)
+    path.unlink()
+    if systemctl("daemon-reload").returncode:
+        raise RuntimeError("Recovery is disabled. The systemd user manager needs a reload")
+
+
+def linux_watch(root: Path) -> int:
+    try:
+        with operation_lock(root, wait_seconds=0, watcher=True):
+            while True:
+                with operation_lock(root):
+                    enabled = linux_enabled(root)
+                if enabled:
+                    run_once(root, enabled=lambda: linux_enabled(root))
+                else:
+                    # Never stop admitted streams on disable. Keep the watcher
+                    # dormant until the last owned child exits or re-enable.
+                    try:
+                        while os.waitpid(-1, os.WNOHANG)[0]:
+                            pass
+                    except ChildProcessError:
+                        return 0
+                time.sleep(INTERVAL_SECONDS)
+    except OperationBusy:
+        return 0
+
+
 def enable(root: Path) -> None:
+    if platform.system() == "Linux":
+        enable_linux(root)
+        return
     if platform.system() == "Windows":
+        category = windows_login_network()
+        if category != "no_explicit_system_proxy":
+            print("Windows login network policy is " + category + ". Check OPERATIONS.md before relying on recovery.",
+                  file=sys.stderr)
         enable_windows(root)
         return
     if platform.system() != "Darwin":
-        raise RuntimeError("Automatic login startup is available on macOS and Windows; use bridge start on this platform")
+        raise RuntimeError("Automatic login startup is available on macOS, Linux with systemd, and Windows")
     network_policy = capture_macos_network_policy()
     with operation_lock(root):
         path = agent_path(root)
@@ -553,6 +746,9 @@ def enable(root: Path) -> None:
 
 
 def disable(root: Path) -> None:
+    if platform.system() == "Linux":
+        disable_linux(root)
+        return
     if platform.system() == "Windows":
         disable_windows(root)
         return
@@ -592,17 +788,25 @@ def main(arguments: list[str], *, root: Path) -> int:
                 result["last"] = {"result": state["result"], "time": state["time"]}
                 if state.get("reason") == "network_configuration":
                     result["last"]["reason"] = "network_configuration"
+        if system == "Windows":
+            result["login_network"] = windows_login_network()
+        if system == "Linux":
+            result["installed"] = linux_enabled(root)
+            result["loaded"] = bool(result["installed"] and systemctl("is-active", "--quiet", linux_unit(root).name).returncode == 0)
         print(json.dumps(result))
     return 0
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4 or sys.argv[1] not in ("run", "watch") or sys.argv[2] != "--root":
+    if len(sys.argv) != 4 or sys.argv[1] not in ("run", "watch", "watch-user") or sys.argv[2] != "--root":
         raise SystemExit(2)
     root = Path(sys.argv[3]).expanduser().absolute()
     if root.resolve() != Path(__file__).resolve().parent:
         raise SystemExit(2)
     launcher.ROOT = root
+    if sys.argv[1] == "watch-user":
+        if platform.system() != "Linux": raise SystemExit(2)
+        raise SystemExit(linux_watch(root))
     if sys.argv[1] == "watch":
         if platform.system() != "Windows": raise SystemExit(2)
         raise SystemExit(windows_watch(root))

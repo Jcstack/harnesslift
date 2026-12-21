@@ -141,6 +141,17 @@ def read_stream(response) -> tuple[int, list[str]]:
     return comments, events
 
 
+def cancel_during_output(response) -> None:
+    # Active streams can reset the idle keepalive timer on every delta.
+    # Observe a live continuation, then close before the fake origin finishes.
+    for line in response:
+        if line.startswith(b"data:") and line[5:].strip() != b"[DONE]":
+            event = json.loads(line[5:])
+            if event.get("type") == "content_block_delta" and event.get("delta", {}).get("text") == ".":
+                return
+    raise RuntimeError("The client did not receive an active cancellation boundary")
+
+
 def claude_stream(port: int, key: str, *, ca: Path | None = None) -> None:
     claude = os.environ.get("CLAUDE_CODEX_TEST_BIN") or shutil.which("claude")
     if not claude:
@@ -209,9 +220,7 @@ def managed_tls(bundle: Path, origin) -> None:
                 origin.attempts = 0
                 origin.disconnected.clear()
                 with request(value["port"], key, ca=ca) as response:
-                    for line in response:
-                        if line.startswith(b":"):
-                            break
+                    cancel_during_output(response)
                 if not origin.disconnected.wait(8) or origin.attempts != 1:
                     raise RuntimeError("TLS ingress did not propagate synthetic cancellation")
             finally:
@@ -247,9 +256,7 @@ def main() -> None:
             origin.attempts = 0
             origin.disconnected.clear()
             with request(port, key) as response:
-                for line in response:
-                    if line.startswith(b":"):
-                        break
+                cancel_during_output(response)
             if not origin.disconnected.wait(8) or origin.attempts != 1:
                 raise RuntimeError("Client cancellation did not release the synthetic upstream")
             origin.mode = "late-error"

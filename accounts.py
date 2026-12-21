@@ -190,10 +190,7 @@ def token_record(tokens: dict, *, now: datetime | None = None) -> dict:
     return record
 
 
-def oauth_login(root: Path, alias: str, *, timeout: int = 600) -> Path:
-    destination = stage_path(root, alias)
-    if destination.exists():
-        raise RuntimeError("Account alias already exists; choose a new alias")
+def oauth_grant(*, timeout: int = 600, same_owner: bool = False) -> dict:
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     state = secrets.token_urlsafe(32)
@@ -264,7 +261,10 @@ def oauth_login(root: Path, alias: str, *, timeout: int = 600) -> Path:
     try:
         if not webbrowser.open(AUTHORIZE_URL + "?" + urllib.parse.urlencode(params), new=1):
             raise RuntimeError("Could not open the authorization page; existing accounts were not changed")
-        print("Authorization page opened; select the other ChatGPT account. Existing sessions are unchanged.", flush=True)
+        if same_owner:
+            print("Sign in to the same ChatGPT account and workspace in your browser.", flush=True)
+        else:
+            print("Authorization page opened. Select the intended ChatGPT account.", flush=True)
         deadline = time.monotonic() + timeout
         server.timeout = 0.5
         while not result and time.monotonic() < deadline:
@@ -281,6 +281,14 @@ def oauth_login(root: Path, alias: str, *, timeout: int = 600) -> Path:
     tokens = request_json(TOKEN_URL, method="POST", data=body,
                           headers={"Content-Type": "application/x-www-form-urlencoded"})
     record = token_record(tokens)
+    return record
+
+
+def oauth_login(root: Path, alias: str, *, timeout: int = 600) -> Path:
+    destination = stage_path(root, alias)
+    if destination.exists():
+        raise RuntimeError("Account alias already exists; choose a new alias")
+    record = oauth_grant(timeout=timeout)
     create_record(destination, record)
     print(f"Account '{alias}' authorized and staged privately; the running bridge has not switched.", flush=True)
     return destination
@@ -523,9 +531,10 @@ def selected_catalog(root: Path, management: Management) -> dict:
         raise RuntimeError("Account model metadata is unavailable")
     rows = {row["slug"]: row for row in rich if isinstance(row, dict)
             and isinstance(row.get("slug"), str) and row["slug"] in allowed}
-    expected = {slug for slug, row in rows.items() if slug.startswith("gpt-")
-                and not slug.startswith("gpt-image-") and isinstance(row.get("input_modalities"), list)
-                and "text" in row["input_modalities"] and bridge_models.eligible(bridge_models.context_metadata(row))}
+    expected = bridge_models.catalog_snapshot({
+        slug: bridge_models.context_metadata(row) for slug, row in rows.items()
+        if slug.startswith("gpt-") and not slug.startswith("gpt-image-")
+        and isinstance(row.get("input_modalities"), list) and "text" in row["input_modalities"]})
     try:
         completed = subprocess.run(model_helper_command(root / "bridge_models.py", "snapshot"),
             env=model_helper_environment(launcher.service_environment(management.state, runtime)),
@@ -537,17 +546,57 @@ def selected_catalog(root: Path, management: Management) -> dict:
     except (OSError, subprocess.SubprocessError, ValueError):
         raise RuntimeError("Could not verify the selected account model catalog") from None
     if (current() != (name, identity) or not isinstance(models, dict) or not models
-            or set(models) != expected):
+            or models != expected):
         raise RuntimeError("Selected account model catalog is inconsistent; no catalog was published")
     return models
 
 
-def synchronize_managed_catalog(root: Path, management: Management) -> bool:
-    """Reconcile an existing endpoint while preserving its ingress and streams.
+def account_hold_path(root: Path) -> Path:
+    runtime = root / "runtime-managed"
+    hold = runtime / "account.hold"
+    if runtime.is_symlink() or hold.is_symlink():
+        raise RuntimeError("Unsafe account admission marker")
+    return hold
 
-    The caller holds switch_lock. New requests may still arrive between the
-    account update and the replacement publication; that interval is not atomic.
+
+def hold_account_admission(root: Path, *, recovering: bool = False) -> None:
+    """Under switch_lock, require a quiet ingress before changing its origin.
+
+    The management listener has no visibility into legacy direct sessions.
+    They must be finished separately before using a different account.
     """
+    import rolling_runtime
+    hold = account_hold_path(root)
+    managed = rolling_runtime.state(root)
+    if managed is None:
+        if hold.exists() and not recovering:
+            raise RuntimeError("Run account recover before changing the current account")
+        return
+    if hold.exists() and not recovering:
+        raise RuntimeError("Account admission is paused. Run account recover")
+    api_profile.write_private(hold, "paused\n")
+    try:
+        snapshot = rolling_runtime.endpoint_status(root, managed)
+        if snapshot.get("account_hold") is not True:
+            raise RuntimeError("This ingress cannot pause admission. Upgrade it while idle")
+        counts = snapshot.get("active")
+        if (not isinstance(counts, dict) or type(snapshot.get("origin_active")) is not int
+                or snapshot["origin_active"] != 0 or any(type(n) is not int or n != 0 for n in counts.values())):
+            raise RuntimeError("Managed requests are active. Retry the account change when idle")
+    except BaseException:
+        if not recovering:
+            hold.unlink()
+        raise
+
+
+def release_account_admission(root: Path) -> None:
+    if (root / "accounts" / "switch.pending").exists():
+        raise RuntimeError("Account recovery has not finished")
+    account_hold_path(root).unlink(missing_ok=True)
+
+
+def synchronize_managed_catalog(root: Path, management: Management) -> bool:
+    """Reconcile under the account lock. Changes of owner also hold admission."""
     import rolling_runtime
     import runtime_bundle
     value = rolling_runtime.state(root)
@@ -677,7 +726,7 @@ def check_account(root: Path, alias: str) -> dict:
 def switch_account(root: Path, alias: str) -> None:
     with switch_lock(root) as directory:
         journal = directory / "switch.pending"
-        if journal.exists():
+        if journal.exists() or journal.is_symlink() or account_hold_path(root).exists():
             raise RuntimeError("An interrupted account change needs recovery; no additional change was made")
         management = Management(root)
         record = select_record(root, alias)
@@ -702,6 +751,11 @@ def switch_account(root: Path, alias: str) -> None:
             private_json(root / "auth" / name)
             before[name] = True
         api_profile.write_private(journal, json.dumps({"before": before, "target": name}) + "\n")
+        try:
+            hold_account_admission(root)
+        except BaseException:
+            journal.unlink()
+            raise
         try:
             # Enable and publish the validated target before disabling anything.
             # This avoids an interval with no available credential. Disable uses
@@ -737,10 +791,76 @@ def switch_account(root: Path, alias: str) -> None:
                     restored = False
             if restored:
                 journal.unlink()
+                release_account_admission(root)
                 raise RuntimeError("Account switch failed; previous account selection was restored") from None
             raise RuntimeError("Account switch needs local recovery; private switch.pending was retained") from None
         journal.unlink()
+        release_account_admission(root)
         print(f"Account '{alias}' selected for subsequent requests. Existing streams and Claude sessions were not restarted.")
+
+
+def selected_owner(root: Path, management: Management) -> dict:
+    """Require the same single enabled owner on disk and in local management."""
+    installed = local_accounts(root)
+    active = [entry for entry in installed if not entry["record"].get("disabled")]
+    enabled = [entry for entry in management.files() if not entry.get("disabled")]
+    if (len(active) != 1 or len(enabled) != 1 or enabled[0].get("name") != active[0]["name"]
+            or not account_subject(active[0]["record"]) or not active[0]["record"].get("refresh_token")
+            or sum(entry["fingerprint"] == active[0]["fingerprint"] for entry in installed) != 1):
+        raise RuntimeError("A single matching account and person are required for reauthorization")
+    return active[0]
+
+
+def reauthorize(root: Path) -> None:
+    """Renew only the selected bridge login. Never copy a native Codex grant."""
+    import rolling_runtime
+    with switch_lock(root) as directory:
+        if (directory / "switch.pending").exists() or account_hold_path(root).exists() or any(directory.glob("refresh-*.pending")):
+            raise RuntimeError("An account transaction is pending. Run account recover first")
+        manager = Management(root)
+        first = selected_owner(root, manager)
+    # Do not hold the account lock across an interactive browser login.
+    fresh = oauth_grant(same_owner=True)
+    original = first["record"]
+    if (not account_subject(fresh) or fresh.get("type") != "codex"
+            or identity_fingerprint(fresh) != identity_fingerprint(original)):
+        raise RuntimeError("Login returned a different person or workspace. The existing account was retained")
+    with switch_lock(root, wait_seconds=30) as directory:
+        if (directory / "switch.pending").exists() or account_hold_path(root).exists() or any(directory.glob("refresh-*.pending")):
+            raise RuntimeError("An account transaction intervened. No login was replaced")
+        current = Management(root)
+        active = selected_owner(root, current)
+        if (current.state != manager.state or current.key != manager.key or active["name"] != first["name"]
+                or identity_fingerprint(active["record"]) != identity_fingerprint(original)
+                or any(active["record"].get(key) != original.get(key) for key in ("access_token", "refresh_token"))):
+            raise RuntimeError("The bridge or its selected credentials changed during login. No replacement was made")
+        managed = rolling_runtime.state(root)
+        if managed:
+            snapshot = rolling_runtime.endpoint_status(root, managed)
+            counts = snapshot.get("active")
+            if (not isinstance(counts, dict) or any(type(n) is not int or n != 0 for n in counts.values())
+                    or snapshot.get("origin_active", 0) != 0):
+                raise RuntimeError("Wait for active bridge requests to finish before reauthorizing")
+        # Keep private routing preferences. A separate Sign in with ChatGPT
+        # grant, if present, is never inferred from this OAuth response.
+        record = {**active["record"], **fresh, "disabled": False}
+        name = active["name"]
+        checkpoint = directory / ("refresh-" + active["fingerprint"] + ".pending")
+        before = hashlib.sha256(original["refresh_token"].encode()).hexdigest()
+        create_record(checkpoint, {"name": name, "record": record, "before_token_hash": before})
+        try:
+            reply = current.call("POST", "auth-files?" + urllib.parse.urlencode({"name": name}), record)
+            if reply.get("status") != "ok":
+                raise RuntimeError("The local service did not acknowledge the updated grant")
+            updated = selected_owner(root, current)
+            if (updated["name"] != name or identity_fingerprint(updated["record"]) != identity_fingerprint(original)
+                    or updated["record"].get("refresh_token") != fresh.get("refresh_token")
+                    or updated["record"].get("access_token") != fresh.get("access_token")):
+                raise RuntimeError("Updated bridge login could not be verified")
+        except (OSError, RuntimeError, ValueError, KeyError):
+            raise RuntimeError("Reauthorization needs verification. Run harnesslift account recover before retrying") from None
+        checkpoint.unlink()
+    print("Updated the selected Codex bridge login for the same person and workspace. No service was restarted.")
 
 
 def recover_account(root: Path) -> None:
@@ -770,7 +890,19 @@ def recover_account(root: Path) -> None:
             checkpoint.unlink()
             recovered += 1
         path = directory / "switch.pending"
+        if path.is_symlink():
+            raise RuntimeError("Unsafe account recovery journal")
         if not path.exists():
+            if account_hold_path(root).exists():
+                # A crash after journal removal can leave a closed ingress.
+                # Recheck the single owner and catalog before reopening it.
+                hold_account_admission(root, recovering=True)
+                management = Management(root)
+                selected_catalog(root, management)
+                synchronize_managed_catalog(root, management)
+                release_account_admission(root)
+                print("Verified the account catalog and resumed managed requests.")
+                return
             print("Refreshed credentials recovered; selection and sessions retained." if recovered else
                   "No interrupted account change needs recovery.")
             return
@@ -782,6 +914,7 @@ def recover_account(root: Path) -> None:
         known = {row["name"] for row in management.files()}
         if not set(saved).issubset(known):
             raise RuntimeError("Account recovery catalog changed; private record retained for local review")
+        hold_account_admission(root, recovering=True)
         for name, disabled in sorted(saved.items(), key=lambda item: item[1]):
             management.set_disabled(name, disabled)
         after = {row["name"]: bool(row.get("disabled")) for row in management.files()}
@@ -789,6 +922,7 @@ def recover_account(root: Path) -> None:
             raise RuntimeError("Account recovery could not be verified; private record retained")
         synchronize_managed_catalog(root, management)
         path.unlink()
+        release_account_admission(root)
         print("Previous account selection restored; no sessions were restarted.")
 
 
@@ -797,6 +931,7 @@ def main(arguments: list[str], *, root: Path) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     login = commands.add_parser("login", help="Authorize another account without changing running sessions")
     login.add_argument("alias")
+    commands.add_parser("reauth", help="Reauthorize the selected person and workspace without switching accounts")
     commands.add_parser("list", help="Show private account aliases without email or credentials")
     commands.add_parser("recover", help="Restore account selection after an interrupted switch")
     for action in ("check", "use"):
@@ -804,6 +939,8 @@ def main(arguments: list[str], *, root: Path) -> int:
     options = parser.parse_args(arguments)
     if options.command == "login":
         oauth_login(root, options.alias)
+    elif options.command == "reauth":
+        reauthorize(root)
     elif options.command == "check":
         with switch_lock(root):
             check_account(root, options.alias)

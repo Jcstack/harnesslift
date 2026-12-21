@@ -36,8 +36,14 @@ class Handler(BaseHTTPRequestHandler):
         json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         if "count_tokens" in self.path:
             self.send_response(200); self.end_headers(); self.wfile.write(b'{"input_tokens":100}'); return
-        index = len(self.server.requests)
-        self.server.requests.append(index)
+        # Newer clients also ask for auxiliary inference in the same session.
+        # Answer those requests without advancing the two main usage samples.
+        if self.headers.get("x-claude-code-request-class") == "auxiliary":
+            self.server.auxiliary = getattr(self.server, "auxiliary", 0) + 1
+            index = -self.server.auxiliary
+        else:
+            index = len(self.server.requests)
+            self.server.requests.append(index)
         fresh, cached = (2000, 0) if index == 0 else (500, 1500)
         usage = {"input_tokens": fresh, "cache_creation_input_tokens": 0,
                  "cache_read_input_tokens": cached, "output_tokens": 5}
@@ -171,6 +177,7 @@ def main() -> None:
         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
         env = isolated_environment(root)
         env.update(CLAUDE_CONFIG_DIR=str(config), ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}",
+                   CLAUDE_CODE_GATEWAY_HINT_HEADERS="1",
                    ANTHROPIC_AUTH_TOKEN="fixture-only", ANTHROPIC_DEFAULT_SONNET_MODEL="gpt-6.1-sol",
                    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_TELEMETRY="1", TERM="xterm-256color")
         if args.legacy_env_check or args.legacy_opt_out_check:
@@ -232,7 +239,8 @@ def main() -> None:
                                    observation.get("output_cache_object") and observation.get("output_valid_ratio") and
                                    all(observation.get(key) is True for key in cache_observation.QUOTA_FIELDS))
             hud_quota = any(row.get("quota") is True for row in hud_rows)
-            print(json.dumps({"synthetic_only": True, "fake_message_requests": len(server.requests), "frames": len(frames), "frames_with_usage": len(usages),
+            print(json.dumps({"synthetic_only": True, "fake_message_requests": len(server.requests),
+                "auxiliary_requests": getattr(server, "auxiliary", 0), "frames": len(frames), "frames_with_usage": len(usages),
                 "frames_with_prompt_cache": len(caches), "cache_read_fraction_matches_reported_tokens": correct_counters,
                 "client_inferred_five_minute_ttl_without_provider_ttl": inferred_ttl,
                 "bridge_omits_standard_cache_by_default": "prompt_cache" not in default and "claude_codex_bridge" not in default,

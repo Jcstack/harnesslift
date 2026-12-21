@@ -1,0 +1,2864 @@
+diff --git a/internal/translator/codex/claude/bridge_browser_state_test.go b/internal/translator/codex/claude/bridge_browser_state_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..133da50fb8cb592d7780378316a000f711cbfc48
+--- /dev/null
++++ b/internal/translator/codex/claude/bridge_browser_state_test.go
+@@ -0,0 +1,39 @@
++package claude
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/MoeForge/moego/ojson"
++)
++
++func TestBrowserStateCandidatePreservesSyntheticResultOrder(t *testing.T) {
++	request := []byte(`{"model":"fixture","messages":[{"role":"user","content":"fixture"},{"role":"assistant","content":[{"type":"tool_use","id":"mixed","name":"navigate","toolset_name":"browser","input":{}},{"type":"tool_use","id":"only","name":"list_tabs","toolset_name":"browser","input":{}},{"type":"tool_use","id":"other","name":"fixture","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"mixed","toolset_name":"browser","content":[{"type":"text","text":"BEFORE"},{"type":"browser_state","tabs":[{"tab_id":"SYNTHETIC_MIXED","title":"Fixture","url":"https://example.invalid","active":true}]},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aQ=="}},{"type":"text","text":"AFTER"}]},{"type":"tool_result","tool_use_id":"only","toolset_name":"browser","content":[{"type":"browser_state","tabs":[{"tab_id":"SYNTHETIC_ONLY","title":"Fixture","url":"https://example.invalid","active":true}]}]},{"type":"tool_result","tool_use_id":"other","content":[{"type":"text","text":"OTHER"},{"type":"browser_state","tabs":[{"tab_id":"SYNTHETIC_UNSCOPED"}]}]}]}],"tools":[]}`)
++	converted, err := ConvertClaudeRequestToCodex("fixture", request, false)
++	if err != nil {
++		t.Fatal("synthetic browser-state request failed")
++	}
++	outputs := map[string]ojson.Result{}
++	for _, item := range ojson.GetBytes(converted, "input").Array() {
++		if item.Get("type").String() == "function_call_output" {
++			outputs[item.Get("call_id").String()] = item.Get("output")
++		}
++	}
++	mixed := outputs["mixed"].Array()
++	if len(mixed) != 4 || mixed[0].Get("type").String() != "input_text" || mixed[0].Get("text").String() != "BEFORE" ||
++		mixed[1].Get("type").String() != "input_text" ||
++		ojson.Get(mixed[1].Get("text").String(), "tabs.0.tab_id").String() != "SYNTHETIC_MIXED" ||
++		mixed[2].Get("type").String() != "input_image" || mixed[2].Get("image_url").String() != "data:image/png;base64,aQ==" ||
++		mixed[3].Get("text").String() != "AFTER" {
++		t.Fatal("mixed synthetic browser-state result was not preserved in order")
++	}
++	only := outputs["only"].Array()
++	if len(only) != 1 || only[0].Get("type").String() != "input_text" ||
++		ojson.Get(only[0].Get("text").String(), "tabs.0.tab_id").String() != "SYNTHETIC_ONLY" {
++		t.Fatal("state-only synthetic browser result was not preserved")
++	}
++	if strings.Contains(outputs["other"].Raw, "SYNTHETIC_UNSCOPED") ||
++		!strings.Contains(outputs["other"].Raw, "OTHER") {
++		t.Fatal("unscoped synthetic tool-result behavior changed")
++	}
++}
+diff --git a/internal/translator/codex/claude/bridge_gateway_test.go b/internal/translator/codex/claude/bridge_gateway_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..13ac8a4ee75249e095366f2251ca1980ebf0f403
+--- /dev/null
++++ b/internal/translator/codex/claude/bridge_gateway_test.go
+@@ -0,0 +1,146 @@
++package claude
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/MoeForge/moego/ojson"
++)
++
++func TestBridgeGatewayNamesSurviveDeferredToolLifecycle(t *testing.T) {
++	first := "mcp__gateway__mcp_github-12345678-9abc-def0-1234-56789abcdef0-12345678_create-branch"
++	second := "mcp__gateway__mcp_github-0b9e7c1d-1111-2222-3333-444455556666-89abcdef_create-branch"
++	tools := []any{
++		map[string]any{"name": "ToolSearch", "input_schema": map[string]any{"type": "object"}},
++		map[string]any{"name": first, "defer_loading": true, "input_schema": map[string]any{"type": "object"}},
++		map[string]any{"name": second, "defer_loading": true, "input_schema": map[string]any{"type": "object"}},
++	}
++	initial := []any{map[string]any{"role": "user", "content": "Find a synthetic tool"}}
++	revealed := append(append([]any{}, initial...),
++		map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "search_1", "name": "ToolSearch", "input": map[string]any{}}}},
++		map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "search_1", "content": []any{
++			map[string]any{"type": "tool_reference", "tool_name": first}, map[string]any{"type": "tool_reference", "tool_name": second},
++		}}}},
++	)
++	makeRequest := func(messages []any) []byte {
++		b, err := json.Marshal(map[string]any{"model": "gpt-6.1-sol", "tools": tools, "messages": messages})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return b
++	}
++	translate := func(raw []byte) []byte {
++		b, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", raw, false)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return b
++	}
++	before := translate(makeRequest(initial))
++	raw := makeRequest(revealed)
++	after := translate(raw)
++	if ojson.GetBytes(before, "tools").Raw != ojson.GetBytes(after, "tools").Raw {
++		t.Fatal("deferred reveal changed the stable top-level tool prefix")
++	}
++	var names []string
++	for _, item := range ojson.GetBytes(after, "input").Array() {
++		if item.Get("type").String() == "additional_tools" {
++			for _, tool := range item.Get("tools").Array() {
++				names = append(names, tool.Get("name").String())
++			}
++		}
++	}
++	if len(names) != 2 || names[0] == names[1] || !strings.Contains(names[0], "create-branch") || !strings.Contains(names[1], "create-branch") || len(names[0]) > 64 || len(names[1]) > 64 {
++		t.Fatalf("gateway names are not distinct, readable and bounded: %q", names)
++	}
++	if !strings.Contains(names[0], "12345678") || !strings.Contains(names[1], "0b9e7c1d") {
++		t.Fatal("gateway names lost their recognizable instance prefixes")
++	}
++	completed := []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_fixture","model":"gpt-6.1-sol","output":[{"type":"function_call","call_id":"call_a","name":%q,"arguments":"{}"},{"type":"function_call","call_id":"call_b","name":%q,"arguments":"{}"}]}}`, names[0], names[1]))
++	var nonstreamState any
++	answer := ConvertCodexResponseToClaudeNonStream(context.Background(), "", raw, nil, completed, &nonstreamState)
++	if ojson.GetBytes(answer, "content.0.name").String() != first || ojson.GetBytes(answer, "content.1.name").String() != second {
++		t.Fatal("non-streaming tool names did not restore both original names")
++	}
++	var streamState any
++	var stream []byte
++	for _, event := range perfCodexEvents(names) {
++		stream = append(stream, bytes.Join(ConvertCodexResponseToClaude(context.Background(), "", raw, nil, event, &streamState), nil)...)
++	}
++	for _, name := range []string{first, second} {
++		if !bytes.Contains(stream, []byte(name)) {
++			t.Fatal("streaming tool name did not restore its original")
++		}
++	}
++	continued := append(append([]any{}, revealed...),
++		map[string]any{"role": "assistant", "content": []any{
++			map[string]any{"type": "tool_use", "id": "call_a", "name": first, "input": map[string]any{}},
++			map[string]any{"type": "tool_use", "id": "call_b", "name": second, "input": map[string]any{}},
++		}},
++		map[string]any{"role": "user", "content": []any{
++			map[string]any{"type": "tool_result", "tool_use_id": "call_a", "content": "a"},
++			map[string]any{"type": "tool_result", "tool_use_id": "call_b", "content": "b"},
++		}},
++		map[string]any{"role": "system", "content": []any{map[string]any{"type": "tool_removal", "tool": map[string]any{"type": "tool_reference", "name": first}}}},
++	)
++	last := translate(makeRequest(continued))
++	previous := ojson.GetBytes(after, "input").Array()
++	now := ojson.GetBytes(last, "input").Array()
++	if len(now) < len(previous) {
++		t.Fatal("continuation discarded the earlier input")
++	}
++	for i := range previous {
++		if previous[i].Raw != now[i].Raw {
++			t.Fatal("continuation changed the cached input prefix")
++		}
++	}
++	seen := map[string]bool{}
++	for _, item := range now {
++		if item.Get("type").String() == "function_call" {
++			seen[item.Get("name").String()] = true
++		}
++	}
++	if !seen[names[0]] || !seen[names[1]] {
++		t.Fatal("continuation did not replay both mapped tool calls")
++	}
++	allowed := map[string]bool{}
++	for _, item := range ojson.GetBytes(last, "tool_choice.tools").Array() {
++		allowed[item.Get("name").String()] = true
++	}
++	if allowed[names[0]] || !allowed[names[1]] {
++		t.Fatal("tool removal did not constrain the mapped names")
++	}
++}
++
++func TestBridgeGatewayNameCollisionWithExistingShortName(t *testing.T) {
++	first := "mcp__gateway__mcp_github-12345678-9abc-def0-1234-56789abcdef0-12345678_create-branch"
++	second := "mcp__gateway__mcp_github-0b9e7c1d-1111-2222-3333-444455556666-89abcdef_create-branch"
++	short := shortenNameIfNeeded(first)
++	names := buildShortNameMap([]string{short, first, second})
++	if names[short] != short || names[first] == names[second] || names[first] == short || names[second] == short {
++		t.Fatal("short names collided with an existing tool")
++	}
++	for _, name := range []string{first, second} {
++		if !strings.Contains(names[name], "create-branch") || len(names[name]) > 64 {
++			t.Fatal("collision suffix obscured the tool or exceeded the limit")
++		}
++	}
++}
++
++func TestBridgeGatewaySharedInstancePrefixesAreStillDistinct(t *testing.T) {
++	first := "mcp__gateway__mcp_github-12345678-9abc-def0-1234-56789abcdef0-12345678_create-branch"
++	second := "mcp__gateway__mcp_github-12345678-1111-2222-3333-444455556666-89abcdef_create-branch"
++	names := buildShortNameMap([]string{first, second})
++	if names[first] == names[second] || !strings.Contains(names[first], "12345678-") || !strings.Contains(names[second], "12345678-") {
++		t.Fatal("different instances sharing an ID prefix were not distinguished")
++	}
++	for _, name := range []string{first, second} {
++		if !strings.Contains(names[name], "create-branch") || len(names[name]) > 64 {
++			t.Fatal("instance identifier obscured the action or exceeded the limit")
++		}
++	}
++}
+diff --git a/internal/translator/codex/claude/bridge_tool_contract.go b/internal/translator/codex/claude/bridge_tool_contract.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0409ffea58142090ac3dd95b93ba39db65e399c
+--- /dev/null
++++ b/internal/translator/codex/claude/bridge_tool_contract.go
+@@ -0,0 +1,586 @@
++package claude
++
++import (
++	"encoding/json"
++	"fmt"
++	"io"
++	"reflect"
++	"strconv"
++	"strings"
++	"unicode/utf8"
++
++	"github.com/MoeForge/moego/ojson"
++)
++
++// decodeUniqueToolJSON rejects ambiguous duplicate keys before comparing a
++// strict schema. Object ordering is irrelevant; arrays and values are kept.
++func decodeUniqueToolJSON(raw string) (any, error) {
++	if len(raw) > 8<<20 || !utf8.ValidString(raw) {
++		return nil, fmt.Errorf("invalid or oversized JSON")
++	}
++	remaining := 300000
++	decoder := json.NewDecoder(strings.NewReader(raw))
++	decoder.UseNumber()
++	depth := 0
++	var read func() (any, error)
++	read = func() (any, error) {
++		remaining--
++		if remaining < 0 {
++			return nil, fmt.Errorf("JSON token limit exceeded")
++		}
++		token, err := decoder.Token()
++		if err != nil {
++			return nil, err
++		}
++		delim, container := token.(json.Delim)
++		if !container {
++			return token, nil
++		}
++		depth++
++		if depth > 64 {
++			return nil, fmt.Errorf("JSON nesting limit exceeded")
++		}
++		defer func() { depth-- }()
++		switch delim {
++		case '{':
++			result := map[string]any{}
++			for decoder.More() {
++				keyToken, err := decoder.Token()
++				if err != nil {
++					return nil, err
++				}
++				key, ok := keyToken.(string)
++				if !ok {
++					return nil, fmt.Errorf("invalid object key")
++				}
++				if _, exists := result[key]; exists {
++					return nil, fmt.Errorf("duplicate object key")
++				}
++				value, err := read()
++				if err != nil {
++					return nil, err
++				}
++				result[key] = value
++			}
++			end, err := decoder.Token()
++			if err != nil || end != json.Delim('}') {
++				return nil, fmt.Errorf("invalid object end")
++			}
++			return result, nil
++		case '[':
++			result := []any{}
++			for decoder.More() {
++				value, err := read()
++				if err != nil {
++					return nil, err
++				}
++				result = append(result, value)
++			}
++			end, err := decoder.Token()
++			if err != nil || end != json.Delim(']') {
++				return nil, fmt.Errorf("invalid array end")
++			}
++			return result, nil
++		default:
++			return nil, fmt.Errorf("unexpected JSON delimiter")
++		}
++	}
++	result, err := read()
++	if err != nil {
++		return nil, err
++	}
++	if _, err = decoder.Token(); err != io.EOF {
++		return nil, fmt.Errorf("unexpected trailing JSON")
++	}
++	return result, nil
++}
++
++func validateClaudeToolContract(tool ojson.Result) error {
++	if strings.Contains(tool.Get("type").String(), "_toolset_") || tool.Get("toolset_name").Exists() {
++		return &claudeToolPolicyError{"This client toolset needs per-member dispatch. Use named tools with explicit schemas."}
++	}
++	strict, callers := tool.Get("strict"), tool.Get("allowed_callers")
++	if !strict.Exists() && !callers.Exists() {
++		return nil
++	}
++	if _, err := decodeUniqueToolJSON(tool.Raw); err != nil {
++		return &claudeToolPolicyError{"Ambiguous tool definition; request not sent upstream"}
++	}
++	if callers.Exists() {
++		if !callers.IsArray() {
++			return &claudeToolPolicyError{"Unsupported tool caller policy; request not sent upstream"}
++		}
++		direct := false
++		for _, caller := range callers.Array() {
++			if caller.Type != ojson.String {
++				return &claudeToolPolicyError{"Unsupported tool caller policy; request not sent upstream"}
++			}
++			switch caller.String() {
++			case "direct":
++				direct = true
++			case "code_execution_20260120", "code_execution_20260521":
++			default:
++				return &claudeToolPolicyError{"Unsupported tool caller policy; request not sent upstream"}
++			}
++		}
++		if !direct {
++			return &claudeToolPolicyError{"Tool disallows direct calls; request not sent upstream"}
++		}
++	}
++	if strict.Exists() {
++		if strict.Type != ojson.True && strict.Type != ojson.False {
++			return &claudeToolPolicyError{"Invalid strict tool setting; request not sent upstream"}
++		}
++		if strict.Type == ojson.True {
++			schema := tool.Get("input_schema")
++			if !schema.IsObject() {
++				return &claudeToolPolicyError{"Strict tool schema is unavailable; request not sent upstream"}
++			}
++			before, errBefore := decodeUniqueToolJSON(schema.Raw)
++			after, errAfter := decodeUniqueToolJSON(normalizeToolParameters(schema.Raw))
++			if errBefore != nil || errAfter != nil || !reflect.DeepEqual(before, after) ||
++				schema.Get("type").String() != "object" || !supportedToolSchema(before, 0) || tool.Get("name").Type != ojson.String ||
++				strings.TrimSpace(tool.Get("name").String()) == "" || isClaudeWebSearchToolType(tool.Get("type").String()) {
++				return &claudeToolPolicyError{"Strict tool schema would change; request not sent upstream"}
++			}
++		}
++	}
++	return nil
++}
++
++func validateClaudeToolContracts(tools ojson.Result) error {
++	if tools.IsArray() {
++		for _, tool := range tools.Array() {
++			if tool.IsObject() {
++				if err := validateClaudeToolContract(tool); err != nil {
++					return err
++				}
++			}
++		}
++	}
++	return nil
++}
++
++func validateClaudeSystemToolContracts(content ojson.Result) error {
++	if content.IsArray() {
++		for _, part := range content.Array() {
++			if part.Get("type").String() != "tool_addition" {
++				continue
++			}
++			if definition := part.Get("tool.definition"); definition.IsObject() {
++				if err := validateClaudeToolContract(definition); err != nil {
++					return err
++				}
++			}
++		}
++	}
++	return nil
++}
++
++// Deliberately small, closed schema vocabulary. A keyword that we cannot
++// enforce locally must never be silently discarded from a strict definition.
++func supportedToolSchema(value any, depth int) bool {
++	s, ok := value.(map[string]any)
++	if !ok || depth > 24 {
++		return false
++	}
++	kind, _ := s["type"].(string)
++	for k, v := range s {
++		switch k {
++		case "type":
++		case "title", "description":
++			if _, ok := v.(string); !ok {
++				return false
++			}
++		case "items":
++			if kind != "array" {
++				return false
++			}
++		case "properties", "required", "additionalProperties":
++			if kind != "object" {
++				return false
++			}
++		case "enum":
++			allowed, ok := v.([]any)
++			if !ok || len(allowed) == 0 || len(allowed) > 128 || kind != "string" {
++				return false
++			}
++			seen := map[string]bool{}
++			for _, item := range allowed {
++				str, ok := item.(string)
++				if !ok || seen[str] {
++					return false
++				}
++				seen[str] = true
++			}
++		default:
++			return false
++		}
++	}
++	switch kind {
++	case "null", "string", "boolean", "integer", "number":
++		return true
++	case "array":
++		return supportedToolSchema(s["items"], depth+1)
++	case "object":
++		properties, ok := s["properties"].(map[string]any)
++		if !ok || s["additionalProperties"] != false {
++			return false
++		}
++		required, ok := s["required"].([]any)
++		if (!ok && (len(properties) > 0 || hasKey(s, "required"))) || len(required) != len(properties) {
++			return false
++		}
++		seen := map[string]bool{}
++		for _, key := range required {
++			name, ok := key.(string)
++			if !ok || seen[name] || !supportedToolSchema(properties[name], depth+1) {
++				return false
++			}
++			seen[name] = true
++		}
++		return true
++	}
++	return false
++}
++
++func hasKey(m map[string]any, k string) bool { _, ok := m[k]; return ok }
++
++func validStrictValue(schema, value any) bool {
++	s, ok := schema.(map[string]any)
++	if !ok {
++		return false
++	}
++	switch s["type"] {
++	case "object":
++		obj, ok := value.(map[string]any)
++		if !ok {
++			return false
++		}
++		fields, ok := s["properties"].(map[string]any)
++		if !ok || len(obj) != len(fields) {
++			return false
++		}
++		for name, prop := range fields {
++			v, ok := obj[name]
++			if !ok || !validStrictValue(prop, v) {
++				return false
++			}
++		}
++		return true
++	case "array":
++		items, ok := value.([]any)
++		if !ok {
++			return false
++		}
++		for _, v := range items {
++			if !validStrictValue(s["items"], v) {
++				return false
++			}
++		}
++		return true
++	case "number", "integer":
++		n, ok := value.(json.Number)
++		if !ok {
++			return false
++		}
++		// Avoid sending lossy large integers or overflows through a JS client.
++		if s["type"] == "integer" {
++			v, err := n.Int64()
++			return err == nil && v >= -9007199254740991 && v <= 9007199254740991
++		}
++		_, err := n.Float64()
++		return err == nil
++	case "string":
++		v, ok := value.(string)
++		if !ok {
++			return false
++		}
++		if allowed, ok := s["enum"].([]any); ok {
++			for _, item := range allowed {
++				if item == v {
++					return true
++				}
++			}
++			return false
++		}
++		return true
++	case "boolean":
++		_, ok := value.(bool)
++		return ok
++	case "null":
++		return value == nil
++	}
++	return false
++}
++
++// State belongs only to this translation, never to a global name or session.
++// Withhold client calls for the whole batch until the authoritative terminal
++// output agrees with every observed argument, name, index and identity.
++type strictToolGate struct {
++	schemas    map[string]any
++	calls      map[int]*strictToolCall
++	budget     int
++	responseID string
++	closed     bool
++}
++type strictToolCall struct {
++	id, callID, name, done    string
++	deltas                    strings.Builder
++	added, argsDone, itemDone bool
++}
++
++func toolGateForRequest(original, translated []byte) (*strictToolGate, error) {
++	root := ojson.ParseBytes(original)
++	originalTools := root.Get("tools").Array()
++	if claudePayloadMayContainToolAddition(original) {
++		for _, message := range root.Get("messages").Array() {
++			if message.Get("role").String() != "system" {
++				continue
++			}
++			for _, part := range message.Get("content").Array() {
++				if part.Get("type").String() == "tool_addition" && part.Get("tool.definition").IsObject() {
++					originalTools = append(originalTools, part.Get("tool.definition"))
++				}
++			}
++		}
++	}
++	strict := false
++	for _, tool := range originalTools {
++		if tool.Get("strict").Type == ojson.True {
++			strict = true
++			break
++		}
++	}
++	if !strict {
++		return nil, nil
++	}
++	invalid := &claudeToolPolicyError{"Cannot bind the exact strict tool contract to this request"}
++	if _, err := decodeUniqueToolJSON(root.Raw); err != nil {
++		return nil, invalid
++	}
++	names := buildReverseMapFromClaudeOriginalToShortFromResult(root, claudePayloadMayContainToolAddition(original))
++	expected := map[string]any{}
++	for _, tool := range originalTools {
++		if isClaudeWebSearchToolType(tool.Get("type").String()) {
++			continue
++		}
++		name := tool.Get("name").String()
++		if name == "" || strings.TrimSpace(name) != name {
++			return nil, invalid
++		}
++		wire := names[name]
++		if wire == "" {
++			wire = shortenNameIfNeeded(name)
++		}
++		if hasKey(expected, wire) {
++			return nil, invalid
++		}
++		var schema any
++		if tool.Get("strict").Type == ojson.True {
++			schema, _ = decodeUniqueToolJSON(tool.Get("input_schema").Raw)
++			if !supportedToolSchema(schema, 0) {
++				return nil, invalid
++			}
++		}
++		expected[wire] = schema
++	}
++	wire := ojson.ParseBytes(translated)
++	offered := wire.Get("tools").Array()
++	for _, item := range wire.Get("input").Array() {
++		if item.Get("type").String() == "additional_tools" {
++			offered = append(offered, item.Get("tools").Array()...)
++		}
++	}
++	visible := map[string]any{}
++	for _, tool := range offered {
++		if tool.Get("type").String() != "function" {
++			continue
++		}
++		name := tool.Get("name").String()
++		schema, ok := expected[name]
++		if !ok || (tool.Get("strict").Type == ojson.True) != (schema != nil) {
++			return nil, invalid
++		}
++		if schema != nil {
++			actual, err := decodeUniqueToolJSON(tool.Get("parameters").Raw)
++			if err != nil || !reflect.DeepEqual(schema, actual) {
++				return nil, invalid
++			}
++		}
++		visible[name] = schema
++	}
++	if !wire.IsObject() {
++		return nil, invalid
++	}
++	choice := wire.Get("tool_choice")
++	if choice.Type == ojson.String && choice.String() == "none" {
++		clear(visible)
++	}
++	if choice.IsObject() {
++		allow := map[string]bool{}
++		switch choice.Get("type").String() {
++		case "allowed_tools":
++			for _, item := range choice.Get("tools").Array() {
++				if item.Get("type").String() == "function" {
++					allow[item.Get("name").String()] = true
++				}
++			}
++		case "function":
++			allow[choice.Get("name").String()] = true
++		default:
++			return nil, invalid
++		}
++		for name := range visible {
++			if !allow[name] {
++				delete(visible, name)
++			}
++		}
++	}
++	return &strictToolGate{schemas: visible, calls: map[int]*strictToolCall{}, budget: 4 << 20}, nil
++}
++
++func (g *strictToolGate) observe(event ojson.Result) (hold, valid bool) {
++	kind := event.Get("type").String()
++	if g.closed {
++		return true, true
++	}
++	if kind == "response.created" {
++		id := event.Get("response.id")
++		if g.responseID != "" || id.Type != ojson.String || id.String() == "" {
++			return true, false
++		}
++		g.responseID = id.String()
++		return false, true
++	}
++	if kind == "response.completed" || kind == "response.incomplete" {
++		g.closed = true
++		return false, g.terminal(event)
++	}
++	if kind == "response.failed" || kind == "error" {
++		g.closed = true
++		return false, true
++	}
++	item := event.Get("item")
++	argsEvent := kind == "response.function_call_arguments.delta" || kind == "response.function_call_arguments.done"
++	if !argsEvent && (item.Get("type").String() != "function_call" || (kind != "response.output_item.added" && kind != "response.output_item.done")) {
++		return false, true
++	}
++	g.budget -= len(event.Raw)
++	if g.budget < 0 {
++		return true, false
++	}
++	if _, err := decodeUniqueToolJSON(event.Raw); err != nil {
++		return true, false
++	}
++	idx, err := strconv.Atoi(event.Get("output_index").Raw)
++	if err != nil || idx < 0 || idx >= 4096 {
++		return true, false
++	}
++	call := g.calls[idx]
++	if call == nil {
++		if len(g.calls) >= 128 {
++			return true, false
++		}
++		call = &strictToolCall{}
++		g.calls[idx] = call
++	}
++	if call.itemDone || !call.identify(item, event) {
++		return true, false
++	}
++	switch kind {
++	case "response.output_item.added":
++		if call.added || call.argsDone || call.deltas.Len() > 0 || item.Get("arguments").String() != "" {
++			return true, false
++		}
++		call.added = true
++	case "response.function_call_arguments.delta":
++		delta := event.Get("delta")
++		if call.argsDone || delta.Type != ojson.String || call.deltas.Len()+len(delta.String()) > 1<<20 {
++			return true, false
++		}
++		call.deltas.WriteString(delta.String())
++	case "response.function_call_arguments.done":
++		if call.argsDone || !call.confirm(event.Get("arguments")) {
++			return true, false
++		}
++		call.argsDone = true
++	case "response.output_item.done":
++		status := item.Get("status")
++		if (status.Exists() && status.String() != "completed") || !call.confirm(item.Get("arguments")) {
++			return true, false
++		}
++		call.itemDone = true
++	}
++	return true, true
++}
++
++func (call *strictToolCall) identify(item, event ojson.Result) bool {
++	bind := func(dest *string, value ojson.Result) bool {
++		if !value.Exists() {
++			return true
++		}
++		if value.Type != ojson.String || value.String() == "" || len(value.String()) > 512 || (*dest != "" && *dest != value.String()) {
++			return false
++		}
++		*dest = strings.Clone(value.String())
++		return true
++	}
++	return bind(&call.id, item.Get("id")) && bind(&call.id, event.Get("item_id")) &&
++		bind(&call.callID, item.Get("call_id")) && bind(&call.callID, event.Get("call_id")) &&
++		bind(&call.name, item.Get("name")) && bind(&call.name, event.Get("name"))
++}
++
++func (call *strictToolCall) confirm(value ojson.Result) bool {
++	args := value.String()
++	if value.Type != ojson.String || args == "" || len(args) > 1<<20 ||
++		(call.done != "" && call.done != args) || (call.deltas.Len() > 0 && call.deltas.String() != args) {
++		return false
++	}
++	call.done = strings.Clone(args)
++	return true
++}
++
++func (g *strictToolGate) terminal(event ojson.Result) bool {
++	response := event.Get("response")
++	if _, err := decodeUniqueToolJSON(event.Raw); err != nil {
++		return false
++	}
++	if !response.Get("output").IsArray() || (g.responseID != "" && g.responseID != response.Get("id").String()) {
++		return false
++	}
++	ids, callIDs := map[string]bool{}, map[string]bool{}
++	for index, item := range response.Get("output").Array() {
++		if item.Get("type").String() != "function_call" {
++			continue
++		}
++		if event.Get("type").String() != "response.completed" || response.Get("status").String() != "completed" ||
++			item.Get("status").String() != "completed" || len(ids) >= 128 {
++			return false
++		}
++		if i := item.Get("output_index"); i.Exists() && i.Raw != strconv.Itoa(index) {
++			return false
++		}
++		call := g.calls[index]
++		if call == nil {
++			call = &strictToolCall{}
++		}
++		if !call.identify(item, ojson.Result{}) || !call.confirm(item.Get("arguments")) ||
++			item.Get("id").String() == "" || item.Get("call_id").String() == "" || item.Get("name").String() == "" ||
++			ids[call.id] || callIDs[call.callID] {
++			return false
++		}
++		ids[call.id] = true
++		callIDs[call.callID] = true
++		schema, ok := g.schemas[call.name]
++		if !ok {
++			return false
++		}
++		arg, err := decodeUniqueToolJSON(call.done)
++		if _, ok := arg.(map[string]any); !ok || err != nil || (schema != nil && !validStrictValue(schema, arg)) {
++			return false
++		}
++		delete(g.calls, index)
++	}
++	return len(g.calls) == 0
++}
+diff --git a/internal/translator/codex/claude/bridge_tool_contract_test.go b/internal/translator/codex/claude/bridge_tool_contract_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..91aae054bf35ac724c2710d94514a4fc483b61ec
+--- /dev/null
++++ b/internal/translator/codex/claude/bridge_tool_contract_test.go
+@@ -0,0 +1,124 @@
++package claude
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/MoeForge/moego/ojson"
++)
++
++func TestToolContractStrictPreservedWithoutSchemaRewrite(t *testing.T) {
++	raw := []byte(`{"model":"fixture","messages":[{"role":"user","content":"fixture"}],"tools":[{"name":"fixture_tool","strict":true,"input_schema":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}}]}`)
++	got, err := ConvertClaudeRequestToCodex("fixture", raw, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !ojson.GetBytes(got, "tools.0.strict").Bool() {
++		t.Fatal("explicit strict mode was lost")
++	}
++	if !ojson.GetBytes(got, "tools.0.parameters.additionalProperties").Exists() || ojson.GetBytes(got, "tools.0.parameters.additionalProperties").Bool() {
++		t.Fatal("strict schema was not preserved")
++	}
++}
++
++func TestToolContractAbsentAndFalseStrictStayNonStrict(t *testing.T) {
++	for _, field := range []string{"", `,"strict":false`} {
++		raw := []byte(`{"messages":[{"role":"user","content":"fixture"}],"tools":[{"name":"fixture_tool","input_schema":{"type":"object","properties":{}}` + field + `}]}`)
++		got, err := ConvertClaudeRequestToCodex("fixture", raw, false)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if ojson.GetBytes(got, "tools.0.strict").Type != ojson.False {
++			t.Fatal("default tool mode changed")
++		}
++	}
++}
++
++func TestToolContractRejectsAmbiguousAndDeepDefinitions(t *testing.T) {
++	duplicate := []byte(`{"messages":[{"role":"user","content":"fixture"}],"tools":[{"name":"fixture_tool","strict":false,"strict":true,"input_schema":{"type":"object","properties":{}}}]}`)
++	if _, err := ConvertClaudeRequestToCodex("fixture", duplicate, false); err == nil {
++		t.Fatal("duplicate strict fields were accepted")
++	}
++	escapedDuplicate := []byte(`{"messages":[{"role":"user","content":"fixture"}],"tools":[{"name":"fixture_tool","\u0073trict":false,"strict":true,"input_schema":{"type":"object","properties":{}}}]}`)
++	if _, err := ConvertClaudeRequestToCodex("fixture", escapedDuplicate, false); err == nil {
++		t.Fatal("escaped duplicate strict fields were accepted")
++	}
++	escapedCaller := []byte(`{"messages":[{"role":"user","content":"fixture"}],"tools":[{"name":"fixture_tool","\u0061llowed_callers":["code_execution_20260120"],"input_schema":{"type":"object","properties":{}}}]}`)
++	if _, err := ConvertClaudeRequestToCodex("fixture", escapedCaller, false); err == nil {
++		t.Fatal("escaped caller policy was ignored")
++	}
++	schema := `{"type":"string"}`
++	for i := 0; i < 130; i++ {
++		schema = `{"items":` + schema + `}`
++	}
++	deep := []byte(`{"messages":[{"role":"user","content":"fixture"}],"tools":[{"name":"fixture_tool","strict":true,"input_schema":` + schema + `}]}`)
++	if _, err := ConvertClaudeRequestToCodex("fixture", deep, false); err == nil {
++		t.Fatal("excessive nesting was accepted")
++	}
++}
++
++func TestToolContractIgnoresUserTextThatResemblesAPolicy(t *testing.T) {
++	raw := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"allowed_callers"},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"fixture_tool","allowed_callers":["code_execution_20260120"]}}}]}]}`)
++	_, err := ConvertClaudeRequestToCodex("fixture", raw, false)
++	if err != nil && strings.Contains(err.Error(), "caller") {
++		t.Fatal("user content was treated as a system tool definition")
++	}
++}
++
++func TestToolContractRejectsWeakenedStrictSchema(t *testing.T) {
++	cases := []string{
++		`{"type":"object","properties":{"value":{"type":"string","pattern":"\\p{L}+"}},"required":["value"],"additionalProperties":false}`,
++		`{"$id":"https://fixture.invalid/schema","type":"object","properties":{},"additionalProperties":false}`,
++		`{"type":"object","additionalProperties":false}`,
++		`null`,
++	}
++	for _, schema := range cases {
++		raw := []byte(`{"messages":[{"role":"user","content":"fixture"}],"tools":[{"name":"fixture_tool","strict":true,"input_schema":` + schema + `}]}`)
++		_, err := ConvertClaudeRequestToCodex("fixture", raw, false)
++		if policy, ok := err.(*claudeToolPolicyError); !ok || policy.StatusCode() != 400 || !policy.IsRequestScoped() {
++			t.Fatalf("strict schema rewrite was not rejected as request-scoped: %v", err)
++		}
++	}
++}
++
++func TestToolContractCallerRestrictions(t *testing.T) {
++	cases := []struct {
++		callers  string
++		rejected bool
++	}{
++		{`["direct"]`, false},
++		{`["direct","code_execution_20260120"]`, false},
++		{`["code_execution_20260120"]`, true},
++		{`[]`, true},
++		{`["future_unknown"]`, true},
++		{`["direct",1]`, true},
++		{`null`, true},
++	}
++	for _, tc := range cases {
++		raw := []byte(`{"messages":[{"role":"user","content":"fixture"}],"tools":[{"name":"fixture_tool","allowed_callers":` + tc.callers + `,"input_schema":{"type":"object","properties":{}}}]}`)
++		_, err := ConvertClaudeRequestToCodex("fixture", raw, false)
++		if tc.rejected {
++			if policy, ok := err.(*claudeToolPolicyError); !ok || policy.StatusCode() != 400 || !policy.IsRequestScoped() {
++				t.Fatalf("caller policy was not rejected as request-scoped for %s: %v", tc.callers, err)
++			}
++		} else if err != nil {
++			t.Fatalf("direct caller was rejected: %v", err)
++		}
++	}
++}
++
++func TestToolContractChecksSystemToolAdditions(t *testing.T) {
++	strict := []byte(`{"messages":[{"role":"user","content":"fixture"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"fixture_tool","strict":true,"input_schema":{"type":"object","properties":{},"additionalProperties":false}}}}]}]}`)
++	got, err := ConvertClaudeRequestToCodex("fixture", strict, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	items := ojson.GetBytes(got, `input.#(type=="additional_tools").tools`).Array()
++	if len(items) != 1 || !items[0].Get("strict").Bool() {
++		t.Fatal("strict mode lost from additional tool")
++	}
++	restricted := []byte(`{"messages":[{"role":"user","content":"fixture"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"fixture_tool","allowed_callers":["code_execution_20260120"],"input_schema":{"type":"object","properties":{}}}}}]}]}`)
++	if _, err = ConvertClaudeRequestToCodex("fixture", restricted, false); err == nil {
++		t.Fatal("restricted additional tool was accepted")
++	}
++}
+diff --git a/internal/translator/codex/claude/bridge_tool_gate_test.go b/internal/translator/codex/claude/bridge_tool_gate_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ac00cde41d9cb28e5e678d2b5842b1ba083bd22
+--- /dev/null
++++ b/internal/translator/codex/claude/bridge_tool_gate_test.go
+@@ -0,0 +1,167 @@
++package claude
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/MoeForge/moego/ojson"
++)
++
++const gateSchema = `{"type":"object","properties":{"value":{"type":"string","enum":["yes","no"]}},"required":["value"],"additionalProperties":false}`
++const gateRequest = `{"model":"fixture","messages":[{"role":"user","content":"fixture"}],"tools":[{"name":"safe","strict":true,"input_schema":` + gateSchema + `},{"name":"normal","input_schema":{"type":"object","properties":{}}}]}`
++
++func gateEvent(item any) []byte {
++	data, err := json.Marshal(item)
++	if err != nil {
++		panic(err)
++	}
++	return data
++}
++func gateItem(index int, name, args string) map[string]any {
++	return map[string]any{"type": "function_call", "status": "completed", "id": fmt.Sprintf("fc_%d", index), "call_id": fmt.Sprintf("call_%d", index), "name": name, "arguments": args}
++}
++func gateTerminal(items ...any) []byte {
++	return gateEvent(map[string]any{"type": "response.completed", "response": map[string]any{"id": "resp_fixture", "status": "completed", "output": items}})
++}
++
++func TestBridgeStrictParallelStream(t *testing.T) {
++	orig := []byte(gateRequest)
++	wire, err := ConvertClaudeRequestToCodex("fixture", orig, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, variant := range []string{"valid", "bad-argument", "undeclared", "incomplete", "missing", "delta", "duplicate", "changed-name", "changed-id", "changed-response", "missing-id", "duplicate-key", "cancel"} {
++		t.Run(variant, func(t *testing.T) {
++			var param any
++			ctx, cancel := context.WithCancel(t.Context())
++			defer cancel()
++			send := func(event []byte) string {
++				data := ConvertCodexResponseToClaude(ctx, "fixture", orig, wire, append([]byte("data: "), event...), &param)
++				return string(bytes.Join(data, nil))
++			}
++			send([]byte(`{"type":"response.created","response":{"id":"resp_fixture"}}`))
++			ordinary := gateItem(0, "normal", `{"extra":1}`)
++			strict := gateItem(1, "safe", `{"value":"yes"}`)
++			before := ""
++			for index, call := range []map[string]any{ordinary, strict} {
++				added := gateItem(index, call["name"].(string), "")
++				added["status"] = "in_progress"
++				before += send(gateEvent(map[string]any{"type": "response.output_item.added", "output_index": index, "item": added}))
++			}
++			before += send([]byte(`{"type":"response.output_text.delta","delta":"fixture text","output_index":2,"content_index":0}`))
++			before += send([]byte(`{"type":"response.output_item.done","output_index":3,"item":{"type":"reasoning","encrypted_content":"synthetic"}}`))
++			for _, index := range []int{1, 0} {
++				item := []map[string]any{ordinary, strict}[index]
++				args := item["arguments"].(string)
++				if index == 1 && variant == "delta" {
++					args = `{"value":"no"}`
++				}
++				for _, value := range []string{args[:2], args[2:]} {
++					before += send(gateEvent(map[string]any{"type": "response.function_call_arguments.delta", "output_index": index, "item_id": item["id"], "delta": value}))
++				}
++			}
++			if strings.Contains(before, `"tool_use"`) || strings.Contains(before, "input_json_delta") || !strings.Contains(before, "fixture text") {
++				t.Fatal("premature call or missing interleaved text")
++			}
++			switch variant {
++			case "bad-argument":
++				strict["arguments"] = `{"value":1}`
++			case "undeclared":
++				strict["name"] = "other"
++			case "duplicate":
++				strict["call_id"] = ordinary["call_id"]
++			case "changed-name":
++				strict["name"] = "normal"
++			case "changed-id":
++				strict["id"] = "changed"
++			case "missing-id":
++				delete(strict, "id")
++			case "duplicate-key":
++				strict["arguments"] = `{"value":"yes","value":"yes"}`
++			case "cancel":
++				cancel()
++			}
++			terminal := gateTerminal(ordinary, strict)
++			switch variant {
++			case "incomplete":
++				terminal = bytes.ReplaceAll(terminal, []byte("completed"), []byte("incomplete"))
++			case "missing":
++				terminal = gateTerminal(ordinary)
++			case "changed-response":
++				terminal = bytes.ReplaceAll(terminal, []byte("resp_fixture"), []byte("other"))
++			}
++			end := send(terminal)
++			if variant == "valid" {
++				if strings.Count(end, `"type":"tool_use"`) != 2 || !strings.Contains(end, "message_stop") {
++					t.Fatal("valid parallel batch was lost")
++				}
++			} else if strings.Contains(end, "tool_use") || strings.Contains(end, "input_json_delta") || strings.Contains(end, "message_stop") || !strings.Contains(end, "error") {
++				t.Fatal("unsafe release")
++			}
++			if send(terminal) != "" {
++				t.Fatal("duplicate terminal released a second batch")
++			}
++		})
++	}
++}
++
++func TestBridgeStrictBoundedChecks(t *testing.T) {
++	orig := []byte(gateRequest)
++	wire, err := ConvertClaudeRequestToCodex("fixture", orig, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, args := range []string{`{"value":1}`, `{"value":"yes","x":0}`, `{"value":"other"}`, `{"value":"yes","value":"no"}`, `{}`, `[]`, `null`, `{"value":"yes"}{}`, strings.Repeat("x", (1<<20)+1)} {
++		data := gateTerminal(gateItem(0, "safe", args))
++		if len(ConvertCodexResponseToClaudeNonStream(t.Context(), "fixture", orig, wire, data, nil)) != 0 {
++			t.Fatal("invalid strict output accepted")
++		}
++	}
++	for _, path := range []string{"tools.0.parameters.properties.value.type", "tools.0.strict"} {
++		broken, err := ojson.SetBytes(wire, path, "other")
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, err = toolGateForRequest(orig, broken); err == nil {
++			t.Fatal("changed contract accepted")
++		}
++	}
++	other := bytes.ReplaceAll(orig, []byte(`"normal"`), []byte(`"safe"`))
++	if _, err := ConvertClaudeRequestToCodex("fixture", other, false); err == nil {
++		t.Fatal("ambiguous name")
++	}
++	other = bytes.ReplaceAll(orig, []byte(`"messages":`), []byte(`"tool_choice":{"type":"none"},"messages":`))
++	wire, err = ConvertClaudeRequestToCodex("fixture", other, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(ConvertCodexResponseToClaudeNonStream(t.Context(), "fixture", other, wire, gateTerminal(gateItem(0, "safe", `{"value":"yes"}`)), nil)) != 0 {
++		t.Fatal("forced none bypassed")
++	}
++}
++
++func TestBridgeStrictSchemaVocabulary(t *testing.T) {
++	schema, err := decodeUniqueToolJSON(`{"type":"object","properties":{"a":{"type":"array","items":{"type":"integer"}},"b":{"type":"boolean"},"c":{"type":"null"},"d":{"type":"number"}},"required":["a","b","c","d"],"additionalProperties":false}`)
++	if err != nil || !supportedToolSchema(schema, 0) {
++		t.Fatal(err)
++	}
++	for _, tc := range []struct {
++		a  string
++		ok bool
++	}{{"[1,2]", true}, {"[]", true}, {"[1.5]", false}, {"[9007199254740992]", false}, {"[null]", false}, {"{}", false}} {
++		value, err := decodeUniqueToolJSON(`{"a":` + tc.a + `,"b":true,"c":null,"d":1.5}`)
++		if err != nil || validStrictValue(schema, value) != tc.ok {
++			t.Fatal(tc.a)
++		}
++	}
++	for _, s := range []string{`{"type":"integer","minimum":1}`, `{"type":"string","format":"uuid"}`, `{"type":"string","enum":["a","a"]}`, `{"$ref":"https://example.invalid"}`, `{"type":"object","properties":{},"additionalProperties":true}`} {
++		v, err := decodeUniqueToolJSON(s)
++		if err != nil || supportedToolSchema(v, 0) {
++			t.Fatal("unsupported keyword accepted")
++		}
++	}
++}
+diff --git a/internal/translator/codex/claude/codex_claude_deferred_tools_test.go b/internal/translator/codex/claude/codex_claude_deferred_tools_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a37c63601a49c396c5570d55fd10b2c23432e734
+--- /dev/null
++++ b/internal/translator/codex/claude/codex_claude_deferred_tools_test.go
+@@ -0,0 +1,240 @@
++package claude
++
++import (
++	"github.com/MoeForge/moego/ojson"
++	"testing"
++)
++
++func TestConvertClaudeRequestToCodex_DeferredToolsUseAppendOnlyReveal(t *testing.T) {
++	tools := `[
++		{"name":"ToolSearch","description":"Search tools","input_schema":{"type":"object"}},
++		{"name":"Read","description":"Read a file","input_schema":{"type":"object"}},
++		{"name":"mcp__demo__first","description":"First deferred tool","defer_loading":true,
++		 "input_schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
++		{"name":"mcp__demo__second","description":"Second deferred tool","defer_loading":true,
++		 "input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
++		{"name":"DeferredToolPlaceholder","description":"Never call","defer_loading":true,
++		 "input_schema":{"type":"object"}}
++	]`
++	before := `{"tools":` + tools + `,"messages":[{"role":"user","content":"find a tool"}]}`
++	after := `{"tools":` + tools + `,"messages":[
++		{"role":"user","content":"find a tool"},
++		{"role":"assistant","content":[{"type":"tool_use","id":"call_search","name":"ToolSearch","input":{"query":"demo"}}]},
++		{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_search","content":[
++			{"type":"tool_reference","tool_name":"mcp__demo__first"},
++			{"type":"tool_reference","tool_name":"unknown"},
++			{"type":"tool_reference","tool_name":"mcp__demo__first"},
++			{"type":"tool_reference","tool_name":"mcp__demo__second"}
++		]}]}
++	]}`
++	firstJSON, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", []byte(before), false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	secondJSON, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", []byte(after), false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	first := ojson.ParseBytes(firstJSON)
++	second := ojson.ParseBytes(secondJSON)
++	if first.Get("tools").Raw != second.Get("tools").Raw {
++		t.Fatalf("top-level tool prefix changed: before=%s after=%s", first.Get("tools").Raw, second.Get("tools").Raw)
++	}
++	gotTools := first.Get("tools").Array()
++	if len(gotTools) != 2 || gotTools[0].Get("name").String() != "ToolSearch" || gotTools[1].Get("name").String() != "Read" {
++		t.Fatalf("deferred schemas must be absent initially: %s", first.Get("tools").Raw)
++	}
++	inputs := second.Get("input").Array()
++	if len(inputs) != 4 || inputs[2].Get("type").String() != "function_call_output" || inputs[3].Get("type").String() != "additional_tools" {
++		t.Fatalf("reveal must follow tool output: %s", second.Get("input").Raw)
++	}
++	loaded := inputs[3].Get("tools").Array()
++	if len(loaded) != 2 || loaded[0].Get("name").String() != "mcp__demo__first" || loaded[1].Get("name").String() != "mcp__demo__second" {
++		t.Fatalf("unexpected loaded tools or reference order: %s", inputs[3].Raw)
++	}
++	if loaded[0].Get("parameters.required.0").String() != "id" || loaded[0].Get("defer_loading").Exists() {
++		t.Fatalf("loaded schema was not preserved or sanitized: %s", loaded[0].Raw)
++	}
++}
++
++func TestConvertClaudeRequestToCodex_DeferredRevealFollowsParallelResults(t *testing.T) {
++	request := `{"tools":[
++		{"name":"ToolSearch","input_schema":{"type":"object"}},
++		{"name":"Read","input_schema":{"type":"object"}},
++		{"name":"mcp__demo__lookup","defer_loading":true,"input_schema":{"type":"object"}}
++	],"messages":[
++		{"role":"assistant","content":[
++			{"type":"tool_use","id":"call_a","name":"ToolSearch","input":{}},
++			{"type":"tool_use","id":"call_b","name":"Read","input":{}}
++		]},
++		{"role":"user","content":[
++			{"type":"tool_result","tool_use_id":"call_a","content":[{"type":"tool_reference","tool_name":"mcp__demo__lookup"}]},
++			{"type":"tool_result","tool_use_id":"call_b","content":"ok"}
++		]}
++	]}`
++	converted, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", []byte(request), false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	inputs := ojson.GetBytes(converted, "input").Array()
++	if len(inputs) != 5 || inputs[2].Get("type").String() != "function_call_output" ||
++		inputs[3].Get("type").String() != "function_call_output" || inputs[4].Get("type").String() != "additional_tools" {
++		t.Fatalf("parallel results must precede additional tools: %s", ojson.GetBytes(converted, "input").Raw)
++	}
++}
++
++func TestConvertClaudeRequestToCodex_UnrelatedToolCannotRevealDeferredTool(t *testing.T) {
++	request := `{"tools":[
++		{"name":"Read","input_schema":{"type":"object"}},
++		{"name":"mcp__demo__lookup","defer_loading":true,"input_schema":{"type":"object"}}
++	],"messages":[
++		{"role":"assistant","content":[{"type":"tool_use","id":"call_read","name":"Read","input":{}}]},
++		{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_read","content":[
++			{"type":"tool_reference","tool_name":"mcp__demo__lookup"}
++		]}]}
++	]}`
++	converted, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", []byte(request), false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, item := range ojson.GetBytes(converted, "input").Array() {
++		if item.Get("type").String() == "additional_tools" {
++			t.Fatalf("an unrelated tool result revealed a deferred schema: %s", item.Raw)
++		}
++	}
++}
++
++func TestConvertClaudeRequestToCodex_DropsAnthropicOnlyEagerFlag(t *testing.T) {
++	request := `{"tools":[{"name":"Read","eager_input_streaming":true,"allowed_callers":["direct"],
++	"cache_control":{"type":"ephemeral"},"future_anthropic_field":"unsafe",
++	"input_schema":{"type":"object"}}],
++	"messages":[{"role":"user","content":"read"}]}`
++	converted, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", []byte(request), false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for field := range ojson.GetBytes(converted, "tools.0").Map() {
++		switch field {
++		case "type", "name", "description", "parameters", "strict":
++		default:
++			t.Fatalf("Anthropic-only tool field %q reached Responses: %s", field, ojson.GetBytes(converted, "tools").Raw)
++		}
++	}
++}
++
++func TestConvertClaudeRequestToCodex_ToolRemovalRestrictsCallsWithoutRewritingPrefix(t *testing.T) {
++	tools := `[{"name":"ToolSearch","input_schema":{"type":"object"}},
++		{"name":"Read","input_schema":{"type":"object"}},
++		{"name":"Bash","input_schema":{"type":"object"}},
++		{"name":"mcp__demo__lookup","defer_loading":true,"input_schema":{"type":"object"}}]`
++	before := `{"tools":` + tools + `,"messages":[{"role":"user","content":"before"}]}`
++	after := `{"tools":` + tools + `,"messages":[
++		{"role":"user","content":"before"},
++		{"role":"assistant","content":[{"type":"tool_use","id":"search_1","name":"ToolSearch","input":{}}]},
++		{"role":"user","content":[{"type":"tool_result","tool_use_id":"search_1","content":[{"type":"tool_reference","tool_name":"mcp__demo__lookup"}]}]},
++		{"role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"Bash"}},
++			{"type":"tool_removal","tool":{"type":"tool_reference","name":"mcp__demo__lookup"}}]},
++		{"role":"user","content":"after"}]}`
++	firstJSON, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", []byte(before), false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	secondJSON, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", []byte(after), false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	first := ojson.ParseBytes(firstJSON)
++	second := ojson.ParseBytes(secondJSON)
++	if first.Get("tools").Raw != second.Get("tools").Raw {
++		t.Fatalf("top-level tools changed after removal: %s", second.Get("tools").Raw)
++	}
++	if second.Get("tool_choice.type").String() != "allowed_tools" || second.Get("tool_choice.mode").String() != "auto" {
++		t.Fatalf("tool removal did not constrain callable tools: %s", second.Get("tool_choice").Raw)
++	}
++	allowed := second.Get("tool_choice.tools").Array()
++	if len(allowed) != 2 || allowed[0].Get("name").String() != "ToolSearch" || allowed[1].Get("name").String() != "Read" {
++		t.Fatalf("removed or unrevealed tools remained callable: %s", second.Get("tool_choice").Raw)
++	}
++	if !containsResponsesInputType(second.Get("input"), "additional_tools") {
++		t.Fatal("historical deferred reveal disappeared after removal")
++	}
++}
++
++func TestConvertClaudeRequestToCodex_ToolRemovalThenReaddition(t *testing.T) {
++	request := `{"tools":[{"name":"Read","input_schema":{"type":"object"}},
++		{"name":"Bash","input_schema":{"type":"object"}}],"tool_choice":{"type":"any"},
++		"messages":[{"role":"system","content":[
++			{"type":"tool_removal","tool":{"type":"tool_reference","name":"Bash"}},
++			{"type":"tool_addition","tool":{"type":"tool_reference","name":"Bash"}}]}]}`
++	converted, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", []byte(request), false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	result := ojson.ParseBytes(converted)
++	if result.Get("tool_choice.type").String() != "allowed_tools" || result.Get("tool_choice.mode").String() != "required" {
++		t.Fatalf("required tool choice was lost: %s", result.Get("tool_choice").Raw)
++	}
++	allowed := result.Get("tool_choice.tools").Array()
++	if len(allowed) != 2 || allowed[1].Get("name").String() != "Bash" {
++		t.Fatalf("readded tool not offered: %s", result.Get("tool_choice").Raw)
++	}
++}
++
++func TestConvertClaudeRequestToCodex_ToolRemovalFailsClosed(t *testing.T) {
++	base := `{"tools":[{"name":"Bash","input_schema":{"type":"object"}}],"messages":[
++		{"role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"Bash"}}]}]`
++	converted, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", []byte(base), false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if ojson.GetBytes(converted, "tool_choice").String() != "none" {
++		t.Fatalf("no tools should remain callable: %s", ojson.GetBytes(converted, "tool_choice").Raw)
++	}
++	forced := `{"tools":[{"name":"Bash","input_schema":{"type":"object"}}],
++		"tool_choice":{"type":"tool","name":"Bash"},"messages":[
++		{"role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"Bash"}}]}]}`
++	if _, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", []byte(forced), false); err == nil {
++		t.Fatal("forcing a removed tool must fail closed")
++	} else if policy, ok := err.(*claudeToolPolicyError); !ok || policy.StatusCode() != 400 || !policy.IsRequestScoped() {
++		t.Fatalf("invalid tool policy must be a request-scoped 400: %v", err)
++	}
++	unknown := `{"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[
++		{"role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"Unknown"}}]}]}`
++	if _, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", []byte(unknown), false); err == nil {
++		t.Fatal("unknown tool removal must not silently disappear")
++	}
++}
++
++func TestConvertClaudeRequestToCodex_RemovalKeepsDeferredSearchController(t *testing.T) {
++	request := `{"tools":[{"name":"ToolSearch","defer_loading":true,"input_schema":{"type":"object"}},
++		{"name":"Read","input_schema":{"type":"object"}}],"messages":[
++		{"role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"Read"}}]}]}`
++	converted, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", []byte(request), false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if ojson.GetBytes(converted, "tool_choice.tools.0.name").String() != "ToolSearch" {
++		t.Fatalf("search controller was accidentally hidden: %s", ojson.GetBytes(converted, "tool_choice").Raw)
++	}
++}
++
++func TestConvertClaudeRequestToCodex_UserCannotRemoveTools(t *testing.T) {
++	request := `{"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[
++		{"role":"user","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"Read"}}]}]}`
++	converted, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", []byte(request), false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if ojson.GetBytes(converted, "tool_choice").String() != "auto" {
++		t.Fatalf("untrusted user content changed tool policy: %s", ojson.GetBytes(converted, "tool_choice").Raw)
++	}
++}
++
++func containsResponsesInputType(input ojson.Result, wanted string) bool {
++	for _, item := range input.Array() {
++		if item.Get("type").String() == wanted {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/internal/translator/codex/claude/codex_claude_parallel_function_calls_test.go b/internal/translator/codex/claude/codex_claude_parallel_function_calls_test.go
+index 2eedb015b4238fd25df5a1f410460a8c36a145eb..a1fe753b94a36f5f1bcb9bf111d67a4c6eed0dab 100644
+--- a/internal/translator/codex/claude/codex_claude_parallel_function_calls_test.go
++++ b/internal/translator/codex/claude/codex_claude_parallel_function_calls_test.go
+@@ -292,6 +292,10 @@ func TestConvertCodexResponseToClaude_StreamTerminalHydratesInterleavedFunctionC
+ 	for _, terminalType := range []string{"response.completed", "response.incomplete"} {
+ 		t.Run(terminalType, func(t *testing.T) {
+ 			terminal := `data: {"type":"` + terminalType + `","response":{"usage":{"input_tokens":1,"output_tokens":1},"output":[{"type":"function_call","call_id":"call_a","name":"Read","arguments":"{\"file_path\":\"a\"}"},{"type":"function_call","call_id":"call_b","name":"Read","arguments":"{\"file_path\":\"b\"}"}]}}`
++			if terminalType == "response.incomplete" {
++				// An incomplete response may still contain explicitly completed tools.
++				terminal = strings.ReplaceAll(terminal, `"type":"function_call"`, `"type":"function_call","status":"completed"`)
++			}
+ 			chunks := [][]byte{
+ 				[]byte(`data: {"type":"response.created","response":{"id":"resp_parallel","model":"gpt-5"}}`),
+ 				[]byte(`data: {"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_a","name":"Read"},"output_index":0}`),
+diff --git a/internal/translator/codex/claude/codex_claude_request.go b/internal/translator/codex/claude/codex_claude_request.go
+index 11ea1307bc05495a31def8750883ff0e3bdbcd48..0f949bee2aff661fca71f8414d172c4f147bed22 100644
+--- a/internal/translator/codex/claude/codex_claude_request.go
++++ b/internal/translator/codex/claude/codex_claude_request.go
+@@ -91,6 +91,9 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream,
+ 	templateDoc := ojson.NewDocString(`{"model":"","instructions":"","input":[]}`)
+ 
+ 	rootResult := util.ParseGJSONBytesNoCopy(rawJSON)
++	if err := validateClaudeToolContracts(rootResult.Get("tools")); err != nil {
++		return nil, err
++	}
+ 	mayHaveToolAddition := claudePayloadMayContainToolAddition(rawJSON)
+ 	toolNameMap := buildReverseMapFromClaudeOriginalToShortFromResult(rootResult, mayHaveToolAddition)
+ 	signatureTargetModel := translatorcommon.ResolveCodexReplayTargetModel(modelName, rawJSON)
+@@ -175,6 +178,7 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream,
+ 			pendingFinalAssistantDoc = nil
+ 			pendingFinalAssistantIdx = -1
+ 		}
++		var toolSearchCallIDs map[string]struct{}
+ 
+ 		for i := 0; i < len(messageResults); i++ {
+ 			messageResult := messageResults[i]
+@@ -185,6 +189,9 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream,
+ 			}
+ 			if messageRole == "system" {
+ 				systemContent := messageResult.Get("content")
++				if err := validateClaudeSystemToolContracts(systemContent); err != nil {
++					return nil, err
++				}
+ 				if reminderText, ok := translatorcommon.ClaudeMessageSystemReminderText(systemContent); ok {
+ 					message := []byte(`{"type":"message","role":"user","content":[{"type":"input_text","text":""}]}`)
+ 					message, _ = ojson.SetBytes(message, "content.0.text", reminderText)
+@@ -211,6 +218,7 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream,
+ 			}
+ 			pendingToolUseIDs = nil
+ 			contentItems := make([][]byte, 0, 4)
++
+ 			// Counts only what this turn itself sends, not system reminders flushed beside it.
+ 			// Empty text is forwarded but does not count: it can hide an emptied attachment.
+ 			turnSendable := 0
+@@ -333,6 +341,13 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream,
+ 
+ 				pendingCommentaryMirror = ""
+ 				rawSignature := part.Get("signature").String()
++				if strings.HasPrefix(rawSignature, codexWebReplayPrefix) {
++					if item := decodeCodexWebReplay(rawSignature); item != nil {
++						flushMessage()
++						inputItems = append(inputItems, item)
++					}
++					return
++				}
+ 				if sigcompat.IsCodexCommentarySignatureMarker(rawSignature) {
+ 					appendCommentaryContent(part)
+ 					if visibleCommentary {
+@@ -377,7 +392,14 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream,
+ 							inputItems = append(inputItems, pendingSystemReminders...)
+ 							pendingSystemReminders = nil
+ 						}
++						countBeforeText := len(contentItems)
+ 						appendTextContent(messageContentResult.Get("text").String())
++						if messageRole == "assistant" && len(contentItems) > countBeforeText {
++							if annotations := replayCodexURLCitations(messageContentResult); annotations != nil {
++								last := len(contentItems) - 1
++								contentItems[last], _ = ojson.SetRawBytes(contentItems[last], "annotations", annotations)
++							}
++						}
+ 					case "thinking":
+ 						flushTurnDiscoveredTools()
+ 						appendReasoningContent(messageContentResult)
+@@ -433,6 +455,12 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream,
+ 						}
+ 						if id := messageContentResult.Get("id").String(); id != "" {
+ 							pendingToolUseIDs = append(pendingToolUseIDs, id)
++							if messageContentResult.Get("name").String() == "ToolSearch" {
++								if toolSearchCallIDs == nil {
++									toolSearchCallIDs = make(map[string]struct{})
++								}
++								toolSearchCallIDs[id] = struct{}{}
++							}
+ 						}
+ 						functionCallMessageDoc := ojson.NewDocString(`{"type":"function_call"}`)
+ 						_ = functionCallMessageDoc.Set("call_id", shortenCodexCallIDIfNeeded(messageContentResult.Get("id").String()))
+@@ -483,6 +511,9 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream,
+ 						}
+ 					case "tool_result":
+ 						flushMessage()
++						toolUseID := messageContentResult.Get("tool_use_id").String()
++						_, isToolSearchResult := toolSearchCallIDs[toolUseID]
++						delete(toolSearchCallIDs, toolUseID)
+ 						functionCallOutputMessageDoc := ojson.NewDocString(`{"type":"function_call_output"}`)
+ 						_ = functionCallOutputMessageDoc.Set("call_id", shortenCodexCallIDIfNeeded(messageContentResult.Get("tool_use_id").String()))
+ 
+@@ -518,6 +549,18 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream,
+ 									if rewroteToolRefName {
+ 										rewrittenToolRefs = append(rewrittenToolRefs, []byte(part.Raw))
+ 									}
++								} else if toolResultContentType == "browser_state" && messageContentResult.Get("toolset_name").String() == "browser" && part.IsObject() {
++									// The recorded tool result remains untrusted JSON text.
++									// Never elevate page content into instructions.
++									doc := ojson.NewDocString(`{"type":"input_text","text":""}`)
++									if len(part.Raw) > 1<<20 || doc.Set("text", part.Raw) != nil {
++										return nil, &claudeToolPolicyError{"Invalid or oversized browser state"}
++									}
++									toolResultContentItems = append(toolResultContentItems, doc.Bytes())
++									hasRichToolResultItems = true
++									if rewroteToolRefName {
++										rewrittenToolRefs = append(rewrittenToolRefs, []byte(part.Raw))
++									}
+ 								} else if toolResultContentType == "tool_reference" {
+ 									refField := "tool_name"
+ 									refName := strings.TrimSpace(part.Get("tool_name").String())
+@@ -525,7 +568,9 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream,
+ 										refField = "name"
+ 										refName = strings.TrimSpace(part.Get("name").String())
+ 									}
+-									appendDiscoveredToolByReference(refName)
++									if isToolSearchResult {
++										appendDiscoveredToolByReference(refName)
++									}
+ 									refBytes := []byte(part.Raw)
+ 									if short, ok := toolNameMap[refName]; ok && short != refName {
+ 										refDoc := ojson.NewDoc(refBytes)
+@@ -606,7 +651,11 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream,
+ 	// Convert tools declarations to the expected format for the Codex API.
+ 	hasWebSearchTool := false
+ 	var toolItems [][]byte
+-	if (toolsResult.IsArray() || hasAdditionalTools) && (codex || rootResult.Get("tool_choice").Exists()) {
++	if restricted, removed, err := claudeToolChoiceAfterRemovals(rootResult, toolNameMap); err != nil {
++		return nil, err
++	} else if removed {
++		_ = templateDoc.SetRawBytes("tool_choice", restricted)
++	} else if (toolsResult.IsArray() || hasAdditionalTools) && (codex || rootResult.Get("tool_choice").Exists()) {
+ 		webSearchToolNames := buildClaudeWebSearchToolNameSet(toolsResult)
+ 		_ = templateDoc.SetRawBytes("tool_choice", convertClaudeToolChoiceToCodex(rootResult.Get("tool_choice"), toolNameMap, webSearchToolNames))
+ 	}
+@@ -619,6 +668,7 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream,
+ 		toolItems = make([][]byte, 0, len(toolResults))
+ 		for i := 0; i < len(toolResults); i++ {
+ 			toolResult := toolResults[i]
++
+ 			// Special handling: map Claude web search tool to Codex web_search
+ 			if isClaudeWebSearchToolType(toolResult.Get("type").String()) {
+ 				hasWebSearchTool = true
+@@ -731,6 +781,9 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, stream,
+ 	}
+ 	translatorcommon.SetRawArrayItemsDoc(templateDoc, "input", inputItems)
+ 
++	if _, err := toolGateForRequest(rawJSON, templateDoc.Bytes()); err != nil {
++		return nil, err
++	}
+ 	return templateDoc.Bytes(), drops.Err()
+ }
+ 
+@@ -859,13 +912,52 @@ func shortenNameIfNeeded(name string) string {
+ 	return name[:limit]
+ }
+ 
++var bridgeGatewayParts = regexp.MustCompile(`^(?:mcp_)?([a-z][a-z0-9-]*?)-([0-9a-f]{6,}(?:-[0-9a-f]+)*)_(.+)$`)
++
+ // buildShortNameMap ensures uniqueness of shortened names within a request.
+ func buildShortNameMap(names []string) map[string]string {
+ 	const limit = 64
+ 	used := map[string]struct{}{}
+ 	m := map[string]string{}
+ 
+-	baseCandidate := shortenNameIfNeeded
++	// Keep a unique existing short name and the no-collision wire prefix.
++	// Only disambiguate when two gateway instances would otherwise share a
++	// name. The original permission target and reverse map stay unchanged.
++	owners := make(map[string]string, len(names))
++	collision := map[string]bool{}
++	for _, name := range names {
++		candidate := shortenNameIfNeeded(name)
++		if other, ok := owners[candidate]; ok && other != name {
++			collision[candidate] = true
++		}
++		owners[candidate] = name
++		if len(name) <= limit {
++			used[name] = struct{}{}
++			m[name] = name
++		}
++	}
++	baseCandidate := func(name string) string {
++		legacy := shortenNameIfNeeded(name)
++		if !collision[legacy] || !strings.HasPrefix(name, "mcp__") {
++			return legacy
++		}
++		rest := name[strings.LastIndex(name, "__")+2:]
++		parts := bridgeGatewayParts.FindStringSubmatch(rest)
++		if parts == nil {
++			return legacy
++		}
++		instance := parts[2]
++		digest := sha256.Sum256([]byte(instance))
++		if len(instance) > 8 {
++			instance = instance[:8]
++		}
++		for _, id := range []string{instance + "-" + hex.EncodeToString(digest[:4]), instance, hex.EncodeToString(digest[:3])} {
++			if readable := legacy + "_" + id; len(readable) <= limit {
++				return readable
++			}
++		}
++		return legacy
++	}
+ 
+ 	makeUnique := func(cand string) string {
+ 		if _, ok := used[cand]; !ok {
+@@ -903,9 +995,10 @@ func buildShortNameMap(names []string) map[string]string {
+ }
+ 
+ func convertClaudeFunctionToolToCodex(toolResult ojson.Result, toolNameMap map[string]string, codex bool) []byte {
+-	toolDoc := ojson.NewDocString(toolResult.Raw)
+-	if toolResult.Get("type").Type != ojson.String || toolResult.Get("type").String() != "function" {
+-		_ = toolDoc.Set("type", "function")
++	// Keep Anthropic-only options and editor metadata out of Responses.
++	toolDoc := ojson.NewDocString(`{"type":"function","name":""}`)
++	if description := toolResult.Get("description"); description.Type == ojson.String {
++		_ = toolDoc.Set("description", description.String())
+ 	}
+ 	// Apply shortened name if needed
+ 	if v := toolResult.Get("name"); v.Exists() {
+@@ -916,23 +1009,11 @@ func convertClaudeFunctionToolToCodex(toolResult ojson.Result, toolNameMap map[s
+ 		} else {
+ 			name = shortenNameIfNeeded(name)
+ 		}
+-		if v.Type != ojson.String || name != originalName {
+-			_ = toolDoc.Set("name", name)
+-		}
++		_ = toolDoc.Set("name", name)
+ 	}
+ 	normalizedParams := normalizeToolParameters(toolResult.Get("input_schema").Raw)
+ 	_ = toolDoc.SetRawBytes("parameters", []byte(normalizedParams))
+-	for _, path := range []string{"input_schema", "cache_control", "defer_loading"} {
+-		if toolResult.Get(path).Exists() {
+-			_ = toolDoc.Delete(path)
+-		}
+-	}
+-	if ojson.GetBytesNoCopy([]byte(normalizedParams), "$schema").Exists() {
+-		_ = toolDoc.Delete("parameters.$schema")
+-	}
+-	if strict := toolResult.Get("strict").Type; strict != ojson.False && (codex || strict != ojson.True) {
+-		_ = toolDoc.Set("strict", false)
+-	}
++	_ = toolDoc.Set("strict", toolResult.Get("strict").Type == ojson.True)
+ 	return toolDoc.Bytes()
+ }
+ 
+@@ -1042,6 +1123,171 @@ func convertClaudeSystemAdditionalTools(content, toolsResult ojson.Result, decla
+ 	return itemDoc.Bytes(), true
+ }
+ 
++// Claude keeps its top-level tool prefix stable when a system message removes
++// a tool. Responses allowed_tools expresses the effective callable set without
++// rewriting that prefix or any historical additional_tools input items.
++func claudeToolChoiceAfterRemovals(root ojson.Result, toolNameMap map[string]string) ([]byte, bool, error) {
++	if !strings.Contains(root.Raw, "tool_removal") && !strings.Contains(root.Raw, `\u`) && !strings.Contains(root.Raw, `\U`) {
++		return nil, false, nil
++	}
++	definitions := make(map[string]ojson.Result)
++	active := make(map[string]bool)
++	var order []string
++	declare := func(def ojson.Result, offered bool) {
++		name := strings.TrimSpace(def.Get("name").String())
++		if name == "" || !def.IsObject() {
++			return
++		}
++		if _, exists := definitions[name]; !exists {
++			order = append(order, name)
++		}
++		definitions[name] = def
++		if offered {
++			active[name] = true
++		}
++	}
++	if tools := root.Get("tools"); tools.IsArray() {
++		for _, def := range tools.Array() {
++			declare(def, def.Get("defer_loading").Type != ojson.True || def.Get("name").String() == "ToolSearch")
++		}
++	}
++
++	toolSearchCallIDs := make(map[string]struct{})
++	removed := false
++	for _, message := range root.Get("messages").Array() {
++		role := message.Get("role").String()
++		content := message.Get("content")
++		if !content.IsArray() {
++			continue
++		}
++		for _, block := range content.Array() {
++			switch role {
++			case "assistant":
++				if block.Get("type").String() == "tool_use" && block.Get("name").String() == "ToolSearch" {
++					if id := block.Get("id").String(); id != "" {
++						toolSearchCallIDs[id] = struct{}{}
++					}
++				}
++			case "user":
++				if block.Get("type").String() != "tool_result" {
++					continue
++				}
++				id := block.Get("tool_use_id").String()
++				if _, ok := toolSearchCallIDs[id]; !ok {
++					continue
++				}
++				delete(toolSearchCallIDs, id)
++				for _, ref := range block.Get("content").Array() {
++					if ref.Get("type").String() != "tool_reference" {
++						continue
++					}
++					name := ref.Get("tool_name").String()
++					if name == "" {
++						name = ref.Get("name").String()
++					}
++					def := definitions[name]
++					if def.IsObject() && def.Get("defer_loading").Type == ojson.True &&
++						!isClaudeWebSearchToolType(def.Get("type").String()) {
++						active[name] = true
++					}
++				}
++			case "system":
++				typeName := block.Get("type").String()
++				if typeName != "tool_addition" && typeName != "tool_removal" {
++					continue
++				}
++				spec := block.Get("tool")
++				if typeName == "tool_addition" {
++					if def := spec.Get("definition"); def.IsObject() {
++						if !isClaudeWebSearchToolType(def.Get("type").String()) {
++							declare(def, true)
++						}
++						continue
++					}
++				}
++				name := spec.Get("name").String()
++				if name == "" {
++					name = spec.Get("tool_name").String()
++				}
++				if spec.Get("type").String() == "mcp_tool_reference" {
++					name = "mcp__" + spec.Get("server_name").String() + "__" + name
++				}
++				if typeName == "tool_removal" {
++					removed = true
++					if !definitions[name].IsObject() {
++						return nil, true, &claudeToolPolicyError{fmt.Sprintf("tool_removal references unknown tool %q", name)}
++					}
++					active[name] = false
++				} else if def := definitions[name]; def.IsObject() &&
++					!(isClaudeWebSearchToolType(def.Get("type").String()) && def.Get("defer_loading").Type == ojson.True) {
++					active[name] = true
++				}
++			}
++		}
++	}
++	if !removed {
++		return nil, false, nil
++	}
++
++	choice := root.Get("tool_choice")
++	choiceType := choice.Get("type").String()
++	if choiceType == "" && choice.Type == ojson.String {
++		choiceType = choice.String()
++	}
++	if choiceType == "none" {
++		return []byte(`"none"`), true, nil
++	}
++	if choiceType == "tool" {
++		name := choice.Get("name").String()
++		if !active[name] {
++			return nil, true, &claudeToolPolicyError{fmt.Sprintf("tool_choice forces removed or unavailable tool %q", name)}
++		}
++		return convertClaudeToolChoiceToCodex(choice, toolNameMap, buildClaudeWebSearchToolNameSet(root.Get("tools"))), true, nil
++	}
++
++	var allowed [][]byte
++	webSearchAdded := false
++	for _, name := range order {
++		if !active[name] {
++			continue
++		}
++		if isClaudeWebSearchToolType(definitions[name].Get("type").String()) {
++			if !webSearchAdded {
++				allowed = append(allowed, []byte(`{"type":"web_search"}`))
++				webSearchAdded = true
++			}
++			continue
++		}
++		short := toolNameMap[name]
++		if short == "" {
++			short = shortenNameIfNeeded(name)
++		}
++		spec := []byte(`{"type":"function","name":""}`)
++		spec, _ = ojson.SetBytes(spec, "name", short)
++		allowed = append(allowed, spec)
++	}
++	if len(allowed) == 0 {
++		if choiceType == "any" {
++			return nil, true, &claudeToolPolicyError{"tool_choice requires a tool after all tools were removed"}
++		}
++		return []byte(`"none"`), true, nil
++	}
++	mode := "auto"
++	if choiceType == "any" {
++		mode = "required"
++	}
++	out := []byte(`{"type":"allowed_tools","mode":"auto","tools":[]}`)
++	out, _ = ojson.SetBytes(out, "mode", mode)
++	out, _ = ojson.SetRawBytes(out, "tools", translatorcommon.JoinRawArray(allowed))
++	return out, true, nil
++}
++
++type claudeToolPolicyError struct{ message string }
++
++func (e *claudeToolPolicyError) Error() string         { return e.message }
++func (e *claudeToolPolicyError) StatusCode() int       { return 400 }
++func (e *claudeToolPolicyError) IsRequestScoped() bool { return true }
++
+ func collectClaudeDeclaredToolNames(rootResult ojson.Result, hasDynamicTools bool) []string {
+ 	var names []string
+ 	var deferredNames []string
+diff --git a/internal/translator/codex/claude/codex_claude_response.go b/internal/translator/codex/claude/codex_claude_response.go
+index ba7d09215fdcfe5312a2bfb37a4ebd139f8dac29..7c52d474f0e5ff73addbfa72470a6e05f18467b7 100644
+--- a/internal/translator/codex/claude/codex_claude_response.go
++++ b/internal/translator/codex/claude/codex_claude_response.go
+@@ -9,6 +9,8 @@ package claude
+ import (
+ 	"bytes"
+ 	"context"
++	"crypto/sha256"
++	"hash"
+ 	"math"
+ 	"strings"
+ 
+@@ -41,9 +43,19 @@ type ConvertCodexResponseToClaudeParams struct {
+ 	ShortToOriginalToolNames map[string]string
+ 	ToolNamesResolved        bool
+ 	HasEmittedToolUse        bool
++	RejectedIncompleteTool   bool
++	StrictGate               *strictToolGate
++	ContractChecked          bool
+ 	BlockIndex               int
+ 	HasTextDelta             bool
+ 	TextBlockOpen            bool
++	PendingTextPart          bool
++	UnmappedOutputSeen       bool
++	URLCitationIDs           map[string]struct{}
++	URLCitationTextHash      hash.Hash
++	URLCitationTextBytes     int
++	TextOutputIndex          int64
++	TextContentIndex         int64
+ 	// CommentaryMessageOpen is set while the current `message` output item carries
+ 	// phase "commentary": a preamble GPT-5.x emits before its final_answer item.
+ 	// Its text goes into a thinking block, so clients that render or speak text
+@@ -93,7 +105,7 @@ type codexFunctionCallStream struct {
+ //
+ // Returns:
+ //   - [][]byte: A slice of Claude Code-compatible JSON responses
+-func ConvertCodexResponseToClaude(ctx context.Context, _ string, originalRequestRawJSON, _ []byte, rawJSON []byte, param *any) [][]byte {
++func ConvertCodexResponseToClaude(ctx context.Context, _ string, originalRequestRawJSON, translated []byte, rawJSON []byte, param *any) [][]byte {
+ 	if *param == nil {
+ 		*param = &ConvertCodexResponseToClaudeParams{
+ 			BlockIndex:              0,
+@@ -110,7 +122,29 @@ func ConvertCodexResponseToClaude(ctx context.Context, _ string, originalRequest
+ 	output := make([]byte, 0, 512)
+ 	rootResult := util.ParseGJSONBytesNoCopy(rawJSON)
+ 	params := (*param).(*ConvertCodexResponseToClaudeParams)
++	if params.RejectedIncompleteTool {
++		return [][]byte{}
++	}
+ 
++	if !params.ContractChecked {
++		gate, err := toolGateForRequest(originalRequestRawJSON, translated)
++		if err != nil {
++			params.RejectedIncompleteTool = true
++			return [][]byte{strictToolError()}
++		}
++		params.ContractChecked = true
++		params.StrictGate = gate
++	}
++	if params.StrictGate != nil {
++		hold, valid := params.StrictGate.observe(rootResult)
++		if !valid || (ctx != nil && ctx.Err() != nil) {
++			params.RejectedIncompleteTool = true
++			return [][]byte{strictToolError()}
++		}
++		if hold {
++			return [][]byte{}
++		}
++	}
+ 	typeResult := rootResult.Get("type")
+ 	typeStr := typeResult.String()
+ 	if params.ActiveFunctionCall != nil && shouldDeferCodexStreamEvent(typeStr, rootResult) {
+@@ -155,6 +189,15 @@ func ConvertCodexResponseToClaude(ctx context.Context, _ string, originalRequest
+ 		// output_item.done delivers the reasoning item's final encrypted_content.
+ 	case "response.content_part.added":
+ 		if pt := rootResult.Get("part.type").String(); pt == "output_text" || pt == "refusal" {
++			params.TextOutputIndex = rootResult.Get("output_index").Int()
++			params.TextContentIndex = rootResult.Get("content_index").Int()
++			// An empty upstream part is not delivered answer text. Opening a
++			// Claude text block here makes its interactive client stop instead
++			// of applying native recovery if the stream fails before any text.
++			if pt == "output_text" && rootResult.Get("part.text").String() == "" && !params.UnmappedOutputSeen {
++				params.PendingTextPart = !params.TextBlockOpen && !params.CommentaryMessageOpen
++				break
++			}
+ 			if params.CommentaryMessageOpen {
+ 				output = append(output, startCodexThinkingBlock(params)...)
+ 			} else {
+@@ -166,27 +209,51 @@ func ConvertCodexResponseToClaude(ctx context.Context, _ string, originalRequest
+ 		}
+ 	case "response.output_text.delta", "response.refusal.delta":
+ 		deltaText := rootResult.Get("delta").String()
+-		if deltaText != "" {
+-			params.HasTextDelta = true
++		if value := rootResult.Get("delta"); value.Type == ojson.String && value.String() == "" {
++			if params.UnmappedOutputSeen && !params.CommentaryMessageOpen {
++				// Keep the earlier delivery boundary after an unmapped native
++				// output: an empty answer does not prove that tool effects are absent.
++				output = append(output, finalizeCodexThinkingBlock(params)...)
++				output = append(output, startCodexTextBlock(params)...)
++				break
++			}
++			if !params.TextBlockOpen && !params.CommentaryMessageOpen {
++				params.PendingTextPart = true
++				params.TextOutputIndex = rootResult.Get("output_index").Int()
++				params.TextContentIndex = rootResult.Get("content_index").Int()
++			}
++			// Also keep the whole-item fallback available: an empty delta must
++			// not mark a message's actual text as already streamed.
++			break
+ 		}
++		params.HasTextDelta = true
+ 		if params.CommentaryMessageOpen {
+ 			output = append(output, startCodexThinkingBlock(params)...)
+ 			output = append(output, appendCodexThinkingDelta(params, deltaText)...)
+ 			break
+ 		}
+ 		output = append(output, finalizeCodexThinkingBlock(params)...)
++		params.TextOutputIndex = rootResult.Get("output_index").Int()
++		params.TextContentIndex = rootResult.Get("content_index").Int()
+ 		output = append(output, startCodexTextBlock(params)...)
++		text := rootResult.Get("delta").String()
++		_, _ = params.URLCitationTextHash.Write([]byte(text))
++		params.URLCitationTextBytes += len(text)
+ 		templateDoc := ojson.NewDocString(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}`)
+ 		_ = templateDoc.Set("index", params.BlockIndex)
+ 		_ = templateDoc.Set("delta.text", deltaText)
+ 		template = templateDoc.Bytes()
+ 
+ 		output = translatorcommon.AppendSSEEventBytes(output, "content_block_delta", template, 2)
++	case "response.output_text.annotation.added":
++		output = appendCodexURLCitations(output, params, rootResult.Get("output_index").Int(), rootResult.Get("content_index").Int(),
++			ojson.Parse("["+rootResult.Get("annotation").Raw+"]"))
+ 	case "response.content_part.done":
+ 		if pt := rootResult.Get("part.type").String(); pt == "output_text" || pt == "refusal" {
+ 			if params.CommentaryMessageOpen {
+ 				output = append(output, finalizeCodexCommentaryBlock(params)...)
+ 			} else {
++				output = appendCodexURLCitations(output, params, rootResult.Get("output_index").Int(), rootResult.Get("content_index").Int(), rootResult.Get("part.annotations"))
+ 				output = append(output, stopCodexTextBlock(params)...)
+ 			}
+ 		}
+@@ -195,12 +262,28 @@ func ConvertCodexResponseToClaude(ctx context.Context, _ string, originalRequest
+ 	case "response.completed", "response.incomplete":
+ 		templateDoc := ojson.NewDocString(`{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":0,"output_tokens":0}}`)
+ 		responseData := rootResult.Get("response")
++		if (typeStr == "response.incomplete" && codexIncompleteHasUnconfirmedToolCalls(params, responseData)) ||
++			codexTerminalHasExplicitUnfinishedTool(responseData) {
++			params.RejectedIncompleteTool = true
++			return [][]byte{codexIncompleteToolCallError()}
++		}
++
++		responseData.Get("output").ForEach(func(index, item ojson.Result) bool {
++			output = appendCodexMessageURLCitations(output, params, index.Int(), item)
++			return true
++		})
+ 		output = append(output, finalizeCodexThinkingBlock(params)...)
+ 		output = append(output, stopCodexTextBlock(params)...)
+ 		output = appendCodexFunctionCallsFromTerminal(output, params, originalRequestRawJSON, responseData)
+ 		output = appendDeferredCodexStreamEvents(output, originalRequestRawJSON, param)
+ 		output = append(output, finalizeCodexThinkingBlock(params)...)
+ 		output = append(output, stopCodexTextBlock(params)...)
++		responseData.Get("output").ForEach(func(_, item ojson.Result) bool {
++			if item.Get("type").String() == "web_search_call" {
++				output = appendCodexWebSearchToolResult(output, params, ojson.Result{}, item)
++			}
++			return true
++		})
+ 		_ = templateDoc.Set("delta.stop_reason", mapCodexStopReasonToClaude(codexStopReason(responseData), params.HasEmittedToolUse))
+ 		setClaudeStopSequenceDoc(templateDoc, "delta.stop_sequence", responseData)
+ 		inputTokens, outputTokens, cachedTokens, cacheWriteTokens := extractResponsesUsage(responseData.Get("usage"))
+@@ -251,6 +334,12 @@ func ConvertCodexResponseToClaude(ctx context.Context, _ string, originalRequest
+ 			params.ThinkingSignature = strings.Clone(itemResult.Get("encrypted_content").String())
+ 		case "web_search_call":
+ 			// Defer server_tool_use until output_item.done carries action/query.
++		default:
++			params.UnmappedOutputSeen = true
++			if params.PendingTextPart {
++				output = append(output, finalizeCodexThinkingBlock(params)...)
++				output = append(output, startCodexTextBlock(params)...)
++			}
+ 		}
+ 	case "response.output_item.done":
+ 		itemResult := rootResult.Get("item")
+@@ -265,6 +354,8 @@ func ConvertCodexResponseToClaude(ctx context.Context, _ string, originalRequest
+ 			if params.HasTextDelta {
+ 				if commentary {
+ 					output = append(output, finalizeCodexCommentaryBlock(params)...)
++				} else {
++					output = appendCodexMessageURLCitations(output, params, rootResult.Get("output_index").Int(), itemResult)
+ 				}
+ 				return [][]byte{output}
+ 			}
+@@ -302,16 +393,32 @@ func ConvertCodexResponseToClaude(ctx context.Context, _ string, originalRequest
+ 			}
+ 
+ 			output = append(output, finalizeCodexThinkingBlock(params)...)
+-			output = append(output, startCodexTextBlock(params)...)
+-
+-			templateDoc := ojson.NewDocString(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}`)
+-			_ = templateDoc.Set("index", params.BlockIndex)
+-			_ = templateDoc.Set("delta.text", text)
+-			template = templateDoc.Bytes()
+-			output = translatorcommon.AppendSSEEventBytes(output, "content_block_delta", template, 2)
+-
+-			output = append(output, stopCodexTextBlock(params)...)
++			contentResult.ForEach(func(index, part ojson.Result) bool {
++				text := part.Get("text").String()
++				if part.Get("type").String() == "refusal" && part.Get("refusal").String() != "" {
++					text = part.Get("refusal").String()
++				}
++				if (part.Get("type").String() != "output_text" && part.Get("type").String() != "refusal") || text == "" {
++					return true
++				}
++				params.TextOutputIndex = rootResult.Get("output_index").Int()
++				params.TextContentIndex = index.Int()
++				output = append(output, startCodexTextBlock(params)...)
++				_, _ = params.URLCitationTextHash.Write([]byte(text))
++				params.URLCitationTextBytes += len(text)
++				template = []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}`)
++				template, _ = ojson.SetBytes(template, "index", params.BlockIndex)
++				template, _ = ojson.SetBytes(template, "delta.text", text)
++				output = translatorcommon.AppendSSEEventBytes(output, "content_block_delta", template, 2)
++				output = appendCodexURLCitations(output, params, params.TextOutputIndex, index.Int(), part.Get("annotations"))
++				output = append(output, stopCodexTextBlock(params)...)
++				return true
++			})
+ 		case "function_call":
++			if status := itemResult.Get("status").String(); status != "" && status != "completed" {
++				params.RejectedIncompleteTool = true
++				return [][]byte{codexIncompleteToolCallError()}
++			}
+ 			output = append(output, finalizeCodexThinkingBlock(params)...)
+ 			output = append(output, stopCodexTextBlock(params)...)
+ 			call := codexFunctionCallForEvent(params, rootResult, itemResult)
+@@ -345,6 +452,12 @@ func ConvertCodexResponseToClaude(ctx context.Context, _ string, originalRequest
+ 			params.ThinkingSummarySeen = false
+ 		case "web_search_call":
+ 			output = appendCodexWebSearchToolResult(output, params, rootResult, itemResult)
++		default:
++			params.UnmappedOutputSeen = true
++			if params.PendingTextPart {
++				output = append(output, finalizeCodexThinkingBlock(params)...)
++				output = append(output, startCodexTextBlock(params)...)
++			}
+ 		}
+ 	case "response.function_call_arguments.delta":
+ 		call := codexFunctionCallForEvent(params, rootResult, ojson.Result{})
+@@ -399,6 +512,64 @@ func appendDeferredCodexStreamEvents(output []byte, originalRequestRawJSON []byt
+ 	return output
+ }
+ 
++// Never close an unconfirmed client tool block when a response is incomplete.
++// Returning an SSE error prevents a Claude client from executing a partially
++// generated call and does not replay actions that might already have completed.
++func codexIncompleteToolCallError() []byte {
++	return codexStreamErrorToClaudeError(ojson.Parse(`{"error":{"type":"api_error","message":"Upstream ended before a client tool call was complete."}}`))
++}
++
++func codexTerminalHasExplicitUnfinishedTool(responseData ojson.Result) bool {
++	unfinished := false
++	responseData.Get("output").ForEach(func(_, item ojson.Result) bool {
++		if item.Get("type").String() == "function_call" {
++			status := item.Get("status").String()
++			if status != "" && status != "completed" {
++				unfinished = true
++				return false
++			}
++		}
++		return true
++	})
++	return unfinished
++}
++
++func codexIncompleteHasUnconfirmedToolCalls(params *ConvertCodexResponseToClaudeParams, responseData ojson.Result) bool {
++	confirmed := make(map[*codexFunctionCallStream]bool)
++	unsafe := false
++	responseData.Get("output").ForEach(func(index, item ojson.Result) bool {
++		if item.Get("type").String() != "function_call" {
++			return true
++		}
++		keys := codexFunctionCallKeys(ojson.Result{}, item)
++		if itemOutputIndex := item.Get("output_index"); itemOutputIndex.Exists() {
++			keys = appendUniqueCodexFunctionCallKey(keys, "output:"+itemOutputIndex.Raw)
++		}
++		if index.Exists() {
++			keys = appendUniqueCodexFunctionCallKey(keys, "output:"+index.String())
++		}
++		call := codexFunctionCallForKeys(params, keys)
++		status := item.Get("status").String()
++		if status != "completed" && (status != "" || call == nil || !call.Done) {
++			unsafe = true
++			return false
++		}
++		if call != nil {
++			confirmed[call] = true
++		}
++		return true
++	})
++	if unsafe {
++		return true
++	}
++	for _, call := range params.FunctionCallQueue {
++		if call != nil && !call.Closed && !call.Done && !confirmed[call] {
++			return true
++		}
++	}
++	return false
++}
++
+ func codexStreamErrorToClaudeError(rootResult ojson.Result) []byte {
+ 	errorResult := rootResult.Get("error")
+ 	errType := strings.TrimSpace(errorResult.Get("type").String())
+@@ -451,7 +622,7 @@ func codexStreamErrorToClaudeError(rootResult ojson.Result) []byte {
+ // This function processes the complete Codex response and transforms it into a single Claude Code-compatible
+ // JSON response. It handles message content, tool calls, reasoning content, and usage metadata, combining all
+ // the information into a single response that matches the Claude Code API format.
+-func ConvertCodexResponseToClaudeNonStream(ctx context.Context, _ string, originalRequestRawJSON, _ []byte, rawJSON []byte, _ *any) []byte {
++func ConvertCodexResponseToClaudeNonStream(ctx context.Context, _ string, originalRequestRawJSON, translated []byte, rawJSON []byte, _ *any) []byte {
+ 	revNames := buildReverseMapFromClaudeOriginalShortToOriginal(originalRequestRawJSON)
+ 
+ 	rootResult := util.ParseGJSONBytesNoCopy(rawJSON)
+@@ -460,10 +631,18 @@ func ConvertCodexResponseToClaudeNonStream(ctx context.Context, _ string, origin
+ 		return []byte{}
+ 	}
+ 
++	gate, err := toolGateForRequest(originalRequestRawJSON, translated)
++	if err != nil || (gate != nil && !gate.terminal(rootResult)) {
++		return []byte{}
++	}
+ 	responseData := rootResult.Get("response")
+ 	if !responseData.Exists() {
+ 		return []byte{}
+ 	}
++	if (typeStr == "response.incomplete" && codexIncompleteHasUnconfirmedToolCalls(&ConvertCodexResponseToClaudeParams{}, responseData)) ||
++		codexTerminalHasExplicitUnfinishedTool(responseData) {
++		return []byte{}
++	}
+ 
+ 	outDoc := ojson.NewDocString(`{"id":"","type":"message","role":"assistant","model":"","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}`)
+ 	_ = outDoc.Set("id", responseData.Get("id").String())
+@@ -518,7 +697,7 @@ func ConvertCodexResponseToClaudeNonStream(ctx context.Context, _ string, origin
+ 								}
+ 							}
+ 							if text != "" {
+-								contentBlocks = append(contentBlocks, codexMessageTextBlock(blockType, text))
++								contentBlocks = append(contentBlocks, codexCitedTextBlock(blockType, text, part.Get("annotations")))
+ 								if blockType == "thinking" && translatorcommon.VisibleCodexCommentary(ctx) {
+ 									contentBlocks = append(contentBlocks, codexMessageTextBlock("text", text))
+ 								}
+@@ -980,6 +1159,7 @@ func ClaudeTokenCount(_ context.Context, count int64) []byte {
+ }
+ 
+ func startCodexTextBlock(params *ConvertCodexResponseToClaudeParams) []byte {
++	params.PendingTextPart = false
+ 	if params.TextBlockOpen {
+ 		return nil
+ 	}
+@@ -987,6 +1167,8 @@ func startCodexTextBlock(params *ConvertCodexResponseToClaudeParams) []byte {
+ 	template := []byte(`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+ 	template, _ = ojson.SetBytes(template, "index", params.BlockIndex)
+ 	params.TextBlockOpen = true
++	params.URLCitationTextHash = sha256.New()
++	params.URLCitationTextBytes = 0
+ 
+ 	return translatorcommon.AppendSSEEventBytes(nil, "content_block_start", template, 2)
+ }
+@@ -1018,6 +1200,7 @@ func codexMessageTextBlock(blockType, text string) []byte {
+ }
+ 
+ func stopCodexTextBlock(params *ConvertCodexResponseToClaudeParams) []byte {
++	params.PendingTextPart = false
+ 	if !params.TextBlockOpen {
+ 		return nil
+ 	}
+@@ -1146,3 +1329,7 @@ func finalizeCodexThinkingBlock(params *ConvertCodexResponseToClaudeParams) []by
+ 
+ 	return output
+ }
++
++func strictToolError() []byte {
++	return codexStreamErrorToClaudeError(ojson.Parse(`{"error":{"type":"api_error","message":"Tool contract validation failed. No client tool call was released."}}`))
++}
+diff --git a/internal/translator/codex/claude/codex_claude_response_web_search.go b/internal/translator/codex/claude/codex_claude_response_web_search.go
+index 35024eae76c73ad27fe39def841608bb34c5f747..0569080f0215ae4d484de976afb174fb1af8581d 100644
+--- a/internal/translator/codex/claude/codex_claude_response_web_search.go
++++ b/internal/translator/codex/claude/codex_claude_response_web_search.go
+@@ -1,6 +1,7 @@
+ package claude
+ 
+ import (
++	"encoding/base64"
+ 	"fmt"
+ 	"strings"
+ 
+@@ -9,6 +10,52 @@ import (
+ 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+ )
+ 
++// This internal envelope carries a native web-search output item through the
++// Claude transcript. It is not an encrypted reasoning signature or a credential.
++// Keeping state in the transcript makes replay independent of proxy memory.
++const codexWebReplayPrefix = "codex_web_search:v1:"
++const maxCodexWebReplayBytes = 1 << 20
++
++func validCodexWebReplay(item ojson.Result) bool {
++	if item.Get("type").String() != "web_search_call" || item.Get("id").String() == "" || item.Get("status").String() != "completed" {
++		return false
++	}
++	if item.Get("encrypted_content").String() != "" && !item.Get("action").Exists() {
++		return true
++	}
++	switch item.Get("action.type").String() {
++	case "search":
++		return item.Get("action.query").String() != "" || item.Get("action.queries.#").Int() > 0 || item.Get("action.sources.#").Int() > 0
++	case "open_page":
++		return item.Get("action.url").String() != ""
++	case "find":
++		return item.Get("action.url").String() != "" && item.Get("action.pattern").String() != ""
++	default:
++		return false
++	}
++}
++
++func decodeCodexWebReplay(signature string) []byte {
++	encoded := strings.TrimPrefix(signature, codexWebReplayPrefix)
++	if len(encoded) > base64.RawURLEncoding.EncodedLen(maxCodexWebReplayBytes) {
++		return nil
++	}
++	raw, err := base64.RawURLEncoding.DecodeString(encoded)
++	if err != nil || !json.Valid(raw) || !validCodexWebReplay(ojson.ParseBytes(raw)) {
++		return nil
++	}
++	return raw
++}
++
++func codexWebReplayBlock(item ojson.Result) []byte {
++	if len(item.Raw) > maxCodexWebReplayBytes || !validCodexWebReplay(item) {
++		return nil
++	}
++	block := []byte(`{"type":"thinking","thinking":"","signature":""}`)
++	block, _ = ojson.SetBytes(block, "signature", codexWebReplayPrefix+base64.RawURLEncoding.EncodeToString([]byte(item.Raw)))
++	return block
++}
++
+ func appendCodexWebSearchServerToolUse(output []byte, params *ConvertCodexResponseToClaudeParams, root, item ojson.Result) []byte {
+ 	toolUseID := codexWebSearchToolUseID(params, root, item)
+ 	if toolUseID == "" {
+@@ -20,10 +67,8 @@ func appendCodexWebSearchServerToolUse(output []byte, params *ConvertCodexRespon
+ 	query := codexWebSearchQuery(root, item)
+ 	alreadyStarted := false
+ 	if _, ok := params.WebSearchToolUseIDs[toolUseID]; ok {
+-		alreadyStarted = true
+-		if query == "" {
+-			return output
+-		}
++		// The previous block is closed. Never emit a delta at the next index.
++		return output
+ 	}
+ 
+ 	if !alreadyStarted {
+@@ -65,7 +110,7 @@ func appendCodexWebSearchToolResult(output []byte, params *ConvertCodexResponseT
+ 	if _, ok := params.WebSearchToolResultIDs[toolUseID]; ok {
+ 		return output
+ 	}
+-	if codexWebSearchQuery(root, item) == "" && len(codexWebSearchResultContent(root, item)) == 0 && item.Get("action").Exists() == false {
++	if codexWebSearchQuery(root, item) == "" && len(codexWebSearchResultContent(root, item)) == 0 && !item.Get("action").Exists() && !validCodexWebReplay(item) {
+ 		return output
+ 	}
+ 
+@@ -82,6 +127,19 @@ func appendCodexWebSearchToolResult(output []byte, params *ConvertCodexResponseT
+ 	output = translatorcommon.AppendSSEEventBytes(output, "content_block_stop", stop, 2)
+ 	params.WebSearchToolResultIDs[toolUseID] = struct{}{}
+ 	params.BlockIndex++
++	if block := codexWebReplayBlock(item); block != nil {
++		start := []byte(`{"type":"content_block_start","index":0,"content_block":{}}`)
++		start, _ = ojson.SetBytes(start, "index", params.BlockIndex)
++		start, _ = ojson.SetRawBytes(start, "content_block", []byte(`{"type":"thinking","thinking":""}`))
++		output = translatorcommon.AppendSSEEventBytes(output, "content_block_start", start, 2)
++		delta := []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}}`)
++		delta, _ = ojson.SetBytes(delta, "index", params.BlockIndex)
++		delta, _ = ojson.SetBytes(delta, "delta.signature", ojson.GetBytes(block, "signature").String())
++		output = translatorcommon.AppendSSEEventBytes(output, "content_block_delta", delta, 2)
++		stop, _ = ojson.SetBytes(stop, "index", params.BlockIndex)
++		output = translatorcommon.AppendSSEEventBytes(output, "content_block_stop", stop, 2)
++		params.BlockIndex++
++	}
+ 	if toolUseID == params.LastWebSearchToolUseID {
+ 		params.LastWebSearchToolUseID = ""
+ 	}
+@@ -177,7 +235,7 @@ func appendCodexWebSearchNonStreamBlocks(contentBlocks [][]byte, item ojson.Resu
+ 	emptyRoot := ojson.Result{}
+ 	query := codexWebSearchQuery(emptyRoot, item)
+ 	resultContent := codexWebSearchResultContent(emptyRoot, item)
+-	if query == "" && len(resultContent) == 0 {
++	if query == "" && len(resultContent) == 0 && !validCodexWebReplay(item) {
+ 		return contentBlocks
+ 	}
+ 
+@@ -195,6 +253,9 @@ func appendCodexWebSearchNonStreamBlocks(contentBlocks [][]byte, item ojson.Resu
+ 		_ = resultBlockDoc.SetRawBytes("content", resultContent)
+ 	}
+ 	contentBlocks = append(contentBlocks, resultBlockDoc.Bytes())
++	if block := codexWebReplayBlock(item); block != nil {
++		contentBlocks = append(contentBlocks, block)
++	}
+ 	seen[id] = struct{}{}
+ 	return contentBlocks
+ }
+diff --git a/internal/translator/codex/claude/codex_empty_text_test.go b/internal/translator/codex/claude/codex_empty_text_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..346cc6570068347a0ad28c5a0fe02774470a28eb
+--- /dev/null
++++ b/internal/translator/codex/claude/codex_empty_text_test.go
+@@ -0,0 +1,114 @@
++package claude
++
++import (
++	"context"
++	"github.com/MoeForge/moego/ojson"
++	"strings"
++	"testing"
++)
++
++func emptyTextFixture(events ...string) string {
++	var state any
++	var result strings.Builder
++	for _, event := range events {
++		for _, chunk := range ConvertCodexResponseToClaude(context.Background(), "gpt-6.1-sol", nil, nil,
++			[]byte("data: "+event), &state) {
++			result.Write(chunk)
++		}
++	}
++	return result.String()
++}
++
++func TestBridgeEmptyTextDoesNotClaimDeliveryOrCompletion(t *testing.T) {
++	for _, tail := range [][]string{
++		{`{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}`},
++		{`{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":""}`},
++		{`{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}`,
++			`{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":""}`},
++	} {
++		events := append([]string{`{"type":"response.created","response":{"id":"owned-empty","model":"gpt-6.1-sol"}}`}, tail...)
++		events = append(events, `{"type":"error","error":{"type":"server_error","message":"Owned failed stream"}}`)
++		out := emptyTextFixture(events...)
++		if strings.Contains(out, `"type":"text"`) || strings.Contains(out, `"type":"text_delta"`) ||
++			strings.Contains(out, "message_stop") || strings.Contains(out, "message_delta") || !strings.Contains(out, "event: error") {
++			t.Fatal("an empty unfinished answer claimed content or successful completion")
++		}
++	}
++}
++
++func TestBridgeEmptyDeltaPreservesWholeMessageFallback(t *testing.T) {
++	content := collectCitationStream(t, []string{
++		`{"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","content":[]}}`,
++		`{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}`,
++		`{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":""}`,
++		`{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Retained answer."}]}}`,
++		`{"type":"response.completed","response":{"output":[]}}`,
++	})
++	if ojson.GetBytes(content, "#").Int() != 1 || ojson.GetBytes(content, "0.text").String() != "Retained answer." {
++		t.Fatal("an empty delta discarded or duplicated the whole-message answer")
++	}
++}
++
++func TestBridgeEmptyPartPreservesEarlyCitationAndDedup(t *testing.T) {
++	part := `{"type":"output_text","text":"Fixture answer.","annotations":[` + urlCitationFixture + `]}`
++	item := `{"type":"message","role":"assistant","content":[` + part + `]}`
++	annotation := `{"type":"response.output_text.annotation.added","output_index":0,"content_index":0,"annotation":` + urlCitationFixture + `}`
++	content := collectCitationStream(t, []string{
++		`{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}`,
++		annotation, annotation,
++		`{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"Fixture answer."}`,
++		`{"type":"response.content_part.done","output_index":0,"content_index":0,"part":` + part + `}`,
++		annotation,
++		`{"type":"response.output_item.done","output_index":0,"item":` + item + `}`,
++		`{"type":"response.completed","response":{"output":[` + item + `]}}`,
++	})
++	block := ojson.GetBytes(content, "0")
++	if ojson.GetBytes(content, "#").Int() != 1 || block.Get("text").String() != "Fixture answer." || block.Get("citations.#").Int() != 1 {
++		t.Fatal("early or repeated annotations lost text, duplicated a block, or changed citation count")
++	}
++	// The citation represents only the prefix available when it was emitted;
++	// an early citation is not a binding to later, not-yet-generated text.
++	replayed := replayCodexURLCitations(block)
++	if ojson.GetBytes(replayed, "#").Int() != 1 ||
++		string(canonicalCodexURLCitation(ojson.GetBytes(replayed, "0"))) != string(canonicalCodexURLCitation(ojson.Parse(urlCitationFixture))) {
++		t.Fatal("the native URL annotation did not survive the early-content boundary")
++	}
++}
++
++func TestBridgeInvalidEarlyCitationDoesNotClaimDelivery(t *testing.T) {
++	out := emptyTextFixture(
++		`{"type":"response.content_part.added","part":{"type":"output_text","text":""}}`,
++		`{"type":"response.output_text.annotation.added","annotation":{"type":"url_citation","url":"javascript:invalid"}}`,
++	)
++	if strings.Contains(out, "content_block_start") {
++		t.Fatal("an invalid annotation opened an empty text block")
++	}
++}
++
++func TestBridgeWhitespaceDeltaRemainsRealContent(t *testing.T) {
++	content := collectCitationStream(t, []string{
++		`{"type":"response.content_part.added","part":{"type":"output_text","text":""}}`,
++		`{"type":"response.output_text.delta","delta":" "}`,
++		`{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"must not replace the delta"}]}}`,
++		`{"type":"response.completed","response":{"output":[]}}`,
++	})
++	if ojson.GetBytes(content, "#").Int() != 1 || ojson.GetBytes(content, "0.text").String() != " " {
++		t.Fatal("a nonempty whitespace delta was dropped or replaced")
++	}
++}
++
++func TestBridgeUnmappedNativeOutputKeepsPriorEmptyTextBoundary(t *testing.T) {
++	empty := `{"type":"response.content_part.added","part":{"type":"output_text","text":""}}`
++	for _, kind := range []string{"image_generation_call", "owned_future_output"} {
++		for _, stage := range []string{"added", "done"} {
++			item := `{"type":"response.output_item.` + stage + `","item":{"type":"` + kind + `","status":"completed"}}`
++			for _, events := range [][]string{{item, empty}, {empty, item},
++				{item, `{"type":"response.output_text.delta","delta":""}`}} {
++				out := emptyTextFixture(events...)
++				if !strings.Contains(out, `"type":"text"`) || strings.Contains(out, "message_stop") {
++					t.Fatal("unmapped native output extended recovery beyond the prior delivery boundary")
++				}
++			}
++		}
++	}
++}
+diff --git a/internal/translator/codex/claude/codex_url_citations.go b/internal/translator/codex/claude/codex_url_citations.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c47a818e9e8837c5e94a65a1d2c24d66db301d6
+--- /dev/null
++++ b/internal/translator/codex/claude/codex_url_citations.go
+@@ -0,0 +1,188 @@
++package claude
++
++import (
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"github.com/MoeForge/moego/ojson"
++	"net/url"
++	"strings"
++
++	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
++)
++
++// The index is a bridge-owned, bounded continuation envelope, not an Anthropic
++// encrypted index or a credential. The hash detects edited/merged transcript
++// text before replaying offsets; it is not an authentication signature.
++const codexURLCitationPrefix = "codex_url_citation:v1:"
++const maxCodexURLCitationBytes = 64 << 10
++const maxCodexURLCitations = 1024
++
++type codexURLCitationEnvelope struct {
++	Annotation   json.RawMessage `json:"annotation"`
++	PrefixBytes  int             `json:"prefix_bytes"`
++	PrefixSHA256 string          `json:"prefix_sha256"`
++}
++
++func canonicalCodexURLCitation(annotation ojson.Result) []byte {
++	if len(annotation.Raw) > maxCodexURLCitationBytes || !annotation.IsObject() {
++		return nil
++	}
++	var fields struct {
++		Type       string `json:"type"`
++		URL        string `json:"url"`
++		Title      string `json:"title"`
++		StartIndex *int64 `json:"start_index"`
++		EndIndex   *int64 `json:"end_index"`
++	}
++	if json.Unmarshal([]byte(annotation.Raw), &fields) != nil || fields.Type != "url_citation" ||
++		fields.StartIndex == nil || fields.EndIndex == nil ||
++		*fields.StartIndex < 0 || *fields.EndIndex < *fields.StartIndex {
++		return nil
++	}
++	parsed, err := url.Parse(fields.URL)
++	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" || parsed.User != nil {
++		return nil
++	}
++	var value map[string]any
++	decoder := json.NewDecoder(strings.NewReader(annotation.Raw))
++	decoder.UseNumber()
++	if decoder.Decode(&value) != nil {
++		return nil
++	}
++	raw, err := json.Marshal(value)
++	if err != nil || len(raw) > maxCodexURLCitationBytes {
++		return nil
++	}
++	return raw
++}
++
++func codexURLCitation(raw []byte, prefixBytes int, digest []byte) []byte {
++	encoded, err := json.Marshal(codexURLCitationEnvelope{raw, prefixBytes, hex.EncodeToString(digest)})
++	if err != nil {
++		return nil
++	}
++	// A URL annotation locates the model's answer, not an exact source excerpt.
++	// Never label a generated claim as quoted source text.
++	block := []byte(`{"type":"web_search_result_location","url":"","title":"","cited_text":"","encrypted_index":""}`)
++	block, _ = ojson.SetBytes(block, "url", ojson.GetBytes(raw, "url").String())
++	block, _ = ojson.SetBytes(block, "title", ojson.GetBytes(raw, "title").String())
++	block, _ = ojson.SetBytes(block, "encrypted_index", codexURLCitationPrefix+base64.RawURLEncoding.EncodeToString(encoded))
++	return block
++}
++
++func appendCodexURLCitations(output []byte, params *ConvertCodexResponseToClaudeParams, outputIndex, contentIndex int64, annotations ojson.Result) []byte {
++	if (!params.TextBlockOpen && !params.PendingTextPart) || params.CommentaryMessageOpen || !annotations.IsArray() ||
++		params.TextOutputIndex != outputIndex || params.TextContentIndex != contentIndex {
++		return output
++	}
++	if params.URLCitationIDs == nil {
++		params.URLCitationIDs = make(map[string]struct{})
++	}
++	annotations.ForEach(func(_, annotation ojson.Result) bool {
++		raw := canonicalCodexURLCitation(annotation)
++		if raw == nil || len(params.URLCitationIDs) >= maxCodexURLCitations {
++			return true
++		}
++		identity := fmt.Sprintf("%d:%d:%x", outputIndex, contentIndex, sha256.Sum256(raw))
++		if _, exists := params.URLCitationIDs[identity]; exists {
++			return true
++		}
++		// A real annotation is content even when it precedes the first text
++		// delta. Preserve it without opening blocks for empty or invalid parts.
++		if !params.TextBlockOpen {
++			output = append(output, finalizeCodexThinkingBlock(params)...)
++			output = append(output, startCodexTextBlock(params)...)
++		}
++		citation := codexURLCitation(raw, params.URLCitationTextBytes, params.URLCitationTextHash.Sum(nil))
++		if citation == nil {
++			return true
++		}
++		delta := []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{}}}`)
++		delta, _ = ojson.SetBytes(delta, "index", params.BlockIndex)
++		delta, _ = ojson.SetRawBytes(delta, "delta.citation", citation)
++		output = translatorcommon.AppendSSEEventBytes(output, "content_block_delta", delta, 2)
++		params.URLCitationIDs[identity] = struct{}{}
++		return true
++	})
++	return output
++}
++
++func appendCodexMessageURLCitations(output []byte, params *ConvertCodexResponseToClaudeParams, outputIndex int64, item ojson.Result) []byte {
++	if item.Get("type").String() != "message" || item.Get("phase").String() == "commentary" {
++		return output
++	}
++	item.Get("content").ForEach(func(index, part ojson.Result) bool {
++		if part.Get("type").String() == "output_text" {
++			output = appendCodexURLCitations(output, params, outputIndex, index.Int(), part.Get("annotations"))
++		}
++		return true
++	})
++	return output
++}
++
++func codexCitedTextBlock(blockType, text string, annotations ojson.Result) []byte {
++	block := codexMessageTextBlock(blockType, text)
++	if blockType != "text" || !annotations.IsArray() {
++		return block
++	}
++	var citations [][]byte
++	seen := make(map[string]struct{})
++	digest := sha256.Sum256([]byte(text))
++	annotations.ForEach(func(_, annotation ojson.Result) bool {
++		raw := canonicalCodexURLCitation(annotation)
++		if raw == nil || len(citations) >= maxCodexURLCitations {
++			return true
++		}
++		if _, exists := seen[string(raw)]; !exists {
++			citations = append(citations, codexURLCitation(raw, len(text), digest[:]))
++			seen[string(raw)] = struct{}{}
++		}
++		return true
++	})
++	if len(citations) > 0 {
++		block, _ = ojson.SetRawBytes(block, "citations", translatorcommon.JoinRawArray(citations))
++	}
++	return block
++}
++
++func replayCodexURLCitations(part ojson.Result) []byte {
++	var annotations [][]byte
++	seen := make(map[string]struct{})
++	text := part.Get("text").String()
++	part.Get("citations").ForEach(func(_, citation ojson.Result) bool {
++		index := citation.Get("encrypted_index").String()
++		if citation.Get("type").String() != "web_search_result_location" || !strings.HasPrefix(index, codexURLCitationPrefix) ||
++			len(index) > len(codexURLCitationPrefix)+base64.RawURLEncoding.EncodedLen(maxCodexURLCitationBytes+256) ||
++			len(annotations) >= maxCodexURLCitations {
++			return true
++		}
++		raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(index, codexURLCitationPrefix))
++		var envelope codexURLCitationEnvelope
++		if err != nil || json.Unmarshal(raw, &envelope) != nil || envelope.PrefixBytes < 0 || envelope.PrefixBytes > len(text) {
++			return true
++		}
++		digest := sha256.Sum256([]byte(text[:envelope.PrefixBytes]))
++		if envelope.PrefixSHA256 != hex.EncodeToString(digest[:]) {
++			return true
++		}
++		annotation := ojson.ParseBytes(envelope.Annotation)
++		if annotation.Get("url").String() != citation.Get("url").String() || annotation.Get("title").String() != citation.Get("title").String() {
++			return true
++		}
++		canonical := canonicalCodexURLCitation(annotation)
++		if canonical != nil {
++			if _, exists := seen[string(canonical)]; !exists {
++				annotations = append(annotations, canonical)
++				seen[string(canonical)] = struct{}{}
++			}
++		}
++		return true
++	})
++	if len(annotations) == 0 {
++		return nil
++	}
++	return translatorcommon.JoinRawArray(annotations)
++}
+diff --git a/internal/translator/codex/claude/codex_url_citations_test.go b/internal/translator/codex/claude/codex_url_citations_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..31fe2df0a14c1c08de4710dead8ec912a7f850b2
+--- /dev/null
++++ b/internal/translator/codex/claude/codex_url_citations_test.go
+@@ -0,0 +1,159 @@
++package claude
++
++import (
++	"context"
++	"encoding/json"
++	"github.com/MoeForge/moego/ojson"
++	"strings"
++	"testing"
++)
++
++const urlCitationFixture = `{"type":"url_citation","url":"https://fixture.invalid/docs?q=a&b=c","title":"Fixture source","start_index":0,"end_index":2}`
++
++func collectCitationStream(t *testing.T, events []string) []byte {
++	t.Helper()
++	var param any
++	blocks := map[int64][]byte{}
++	var indices []int64
++	open := map[int64]bool{}
++	for _, event := range events {
++		for _, chunk := range ConvertCodexResponseToClaude(context.Background(), "gpt-6.1-sol", nil, nil, []byte("data: "+event), &param) {
++			for _, line := range strings.Split(string(chunk), "\n") {
++				if !strings.HasPrefix(line, "data: ") {
++					continue
++				}
++				data := ojson.Parse(strings.TrimPrefix(line, "data: "))
++				idx := data.Get("index").Int()
++				switch data.Get("type").String() {
++				case "content_block_start":
++					if _, exists := blocks[idx]; exists {
++						t.Fatal("reused content index")
++					}
++					indices = append(indices, idx)
++					blocks[idx] = []byte(data.Get("content_block").Raw)
++					open[idx] = true
++				case "content_block_delta":
++					if !open[idx] {
++						t.Fatal("delta outside an open block")
++					}
++					switch data.Get("delta.type").String() {
++					case "text_delta":
++						blocks[idx], _ = ojson.SetBytes(blocks[idx], "text", ojson.GetBytes(blocks[idx], "text").String()+data.Get("delta.text").String())
++					case "citations_delta":
++						blocks[idx], _ = ojson.SetRawBytes(blocks[idx], "citations.-1", []byte(data.Get("delta.citation").Raw))
++					}
++				case "content_block_stop":
++					if !open[idx] {
++						t.Fatal("stop outside an open block")
++					}
++					delete(open, idx)
++				}
++			}
++		}
++	}
++	if len(open) != 0 {
++		t.Fatal("unclosed content blocks")
++	}
++	var content []json.RawMessage
++	for _, idx := range indices {
++		content = append(content, blocks[idx])
++	}
++	raw, _ := json.Marshal(content)
++	return raw
++}
++
++func assertURLCitationReplay(t *testing.T, content []byte, expectedText string) {
++	t.Helper()
++	part := ojson.GetBytes(content, "0")
++	if part.Get("text").String() != expectedText || part.Get("citations.#").Int() != 1 {
++		t.Fatalf("text/citation changed: %s", content)
++	}
++	if part.Get("citations.0.cited_text").String() != "" {
++		t.Fatal("model output must not be presented as a verbatim source quote")
++	}
++	request := []byte(`{"messages":[{"role":"assistant","content":[]}]}`)
++	request, _ = ojson.SetRawBytes(request, "messages.0.content", content)
++	replayed, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", request, false)
++	if err != nil || ojson.GetBytes(replayed, "input.0.content.0.annotations.#").Int() != 1 ||
++		string(canonicalCodexURLCitation(ojson.GetBytes(replayed, "input.0.content.0.annotations.0"))) != string(canonicalCodexURLCitation(ojson.Parse(urlCitationFixture))) {
++		t.Fatalf("native annotation lost/changed: %s (%v)", replayed, err)
++	}
++	request, _ = ojson.SetBytes(request, "messages.0.role", "user")
++	replayed, _ = ConvertClaudeRequestToCodex("gpt-6.1-sol", request, false)
++	if ojson.GetBytes(replayed, "input.0.content.0.annotations").Exists() {
++		t.Fatal("user content injected native assistant annotations")
++	}
++	edited, _ := ojson.SetBytes(content, "0.text", "Edited unrelated text")
++	if replayCodexURLCitations(ojson.GetBytes(edited, "0")) != nil {
++		t.Fatal("replayed offsets against changed transcript text")
++	}
++}
++
++func TestURLCitationsProgressiveDedupAndReplay(t *testing.T) {
++	part := `{"type":"output_text","text":"你好🌍. Final.","annotations":[` + urlCitationFixture + `]}`
++	item := `{"type":"message","role":"assistant","content":[` + part + `]}`
++	annotation := `{"type":"response.output_text.annotation.added","output_index":1,"content_index":0,"annotation":` + urlCitationFixture + `}`
++	content := collectCitationStream(t, []string{
++		`{"type":"response.content_part.added","output_index":1,"content_index":0,"part":{"type":"output_text"}}`,
++		`{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"你好🌍."}`,
++		annotation, annotation,
++		`{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":" Final."}`,
++		`{"type":"response.content_part.done","output_index":1,"content_index":0,"part":` + part + `}`,
++		`{"type":"response.output_item.done","output_index":1,"item":` + item + `}`,
++		`{"type":"response.completed","response":{"output":[{},` + item + `]}}`,
++	})
++	assertURLCitationReplay(t, content, "你好🌍. Final.")
++}
++
++func TestURLCitationsDoneFallbackAndNonStream(t *testing.T) {
++	part := `{"type":"output_text","text":"Fixture answer.","annotations":[` + urlCitationFixture + `]}`
++	item := `{"type":"message","role":"assistant","content":[` + part + `]}`
++	for _, stage := range []string{"part", "item", "terminal", "whole-item", "non-stream"} {
++		t.Run(stage, func(t *testing.T) {
++			var content []byte
++			if stage == "non-stream" {
++				response := []byte(`{"type":"response.completed","response":{"output":[` + item + `]}}`)
++				content = []byte(ojson.GetBytes(ConvertCodexResponseToClaudeNonStream(context.Background(), "", nil, nil, response, nil), "content").Raw)
++			} else {
++				events := []string{}
++				if stage != "whole-item" {
++					events = append(events, `{"type":"response.output_text.delta","delta":"Fixture answer."}`)
++				}
++				if stage == "part" {
++					events = append(events, `{"type":"response.content_part.done","part":`+part+`}`)
++				}
++				if stage != "terminal" {
++					events = append(events, `{"type":"response.output_item.done","item":`+item+`}`)
++				}
++				events = append(events, `{"type":"response.completed","response":{"output":[`+item+`]}}`)
++				content = collectCitationStream(t, events)
++			}
++			assertURLCitationReplay(t, content, "Fixture answer.")
++		})
++	}
++}
++
++func TestURLCitationsRejectMalformedAndForeignMetadata(t *testing.T) {
++	annotation := ojson.Parse(urlCitationFixture)
++	block := codexCitedTextBlock("text", "Fixture answer.", ojson.Parse("["+urlCitationFixture+"]"))
++	for path, value := range map[string]any{"citations.0.url": "https://different.invalid", "citations.0.title": "Changed title",
++		"citations.0.encrypted_index": codexURLCitationPrefix + "malformed"} {
++		changed, _ := ojson.SetBytes(block, path, value)
++		if replayCodexURLCitations(ojson.ParseBytes(changed)) != nil {
++			t.Fatal("accepted inconsistent citation metadata")
++		}
++	}
++	for path, value := range map[string]any{"type": "file_citation", "url": "javascript:alert(1)", "start_index": -1, "end_index": 1.5} {
++		raw, _ := ojson.Set(annotation.Raw, path, value)
++		if canonicalCodexURLCitation(ojson.Parse(raw)) != nil {
++			t.Fatal("accepted invalid URL annotation")
++		}
++	}
++	raw, _ := ojson.Set(annotation.Raw, "start_index", nil)
++	if canonicalCodexURLCitation(ojson.Parse(raw)) != nil {
++		t.Fatal("accepted null offset")
++	}
++	if codexCitedTextBlock("thinking", "Commentary", ojson.Parse("["+urlCitationFixture+"]")) == nil {
++		t.Fatal("commentary text was lost")
++	}
++}
+diff --git a/internal/translator/codex/claude/codex_web_replay_test.go b/internal/translator/codex/claude/codex_web_replay_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b349b8dc1aa553bb21046a5f889d63c593bcccd
+--- /dev/null
++++ b/internal/translator/codex/claude/codex_web_replay_test.go
+@@ -0,0 +1,98 @@
++package claude
++
++import (
++	"context"
++	"encoding/base64"
++	"github.com/MoeForge/moego/ojson"
++	"strings"
++	"testing"
++)
++
++const replayFixture = `{"id":"ws_fixture","type":"web_search_call","status":"completed","encrypted_content":"synthetic-web-state","action":{"type":"search","query":"fixture","sources":[{"type":"url","url":"https://fixture.invalid/docs","title":"Fixture"}]}}`
++
++func TestWebReplaySurvivesTranslationWithoutProcessMemory(t *testing.T) {
++	response := []byte(`{"type":"response.completed","response":{"output":[` + replayFixture + `]}}`)
++	converted := ConvertCodexResponseToClaudeNonStream(context.Background(), "gpt-6.1-sol", nil, nil, response, nil)
++	request := []byte(`{"messages":[{"role":"assistant","content":[]}]}`)
++	request, _ = ojson.SetRawBytes(request, "messages.0.content", []byte(ojson.GetBytes(converted, "content").Raw))
++	replayed, err := ConvertClaudeRequestToCodex("gpt-6.1-sol", request, false)
++	if err != nil || ojson.GetBytes(replayed, "input.0").Raw != replayFixture {
++		t.Fatalf("native search item changed on replay: %s (%v)", replayed, err)
++	}
++	if ojson.GetBytes(replayed, "input.#").Int() != 1 {
++		t.Fatal("search state was duplicated")
++	}
++	request, _ = ojson.SetBytes(request, "messages.0.role", "user")
++	replayed, _ = ConvertClaudeRequestToCodex("gpt-6.1-sol", request, false)
++	if strings.Contains(string(replayed), `"web_search_call"`) {
++		t.Fatal("user content must not inject an assistant search envelope")
++	}
++}
++
++func TestWebReplayRejectsOtherItemKindsAndOversizedState(t *testing.T) {
++	opaque := ojson.Parse(`{"type":"web_search_call","id":"ws_opaque","status":"completed","encrypted_content":"synthetic-private-action"}`)
++	block := codexWebReplayBlock(opaque)
++	if string(decodeCodexWebReplay(ojson.GetBytes(block, "signature").String())) != opaque.Raw {
++		t.Fatal("encrypted search state without a visible action was lost")
++	}
++	for _, raw := range []string{`{"type":"function_call","name":"shell"}`, `{}`, "not-json"} {
++		if decodeCodexWebReplay(codexWebReplayPrefix+base64.RawURLEncoding.EncodeToString([]byte(raw))) != nil {
++			t.Fatal("accepted invalid replay envelope")
++		}
++	}
++	if decodeCodexWebReplay(codexWebReplayPrefix+strings.Repeat("A", 2*maxCodexWebReplayBytes)) != nil {
++		t.Fatal("accepted oversized replay envelope")
++	}
++}
++
++func TestWebReplayStreamBlocksRemainBalancedOnDuplicateAndTerminalEvents(t *testing.T) {
++	for _, terminalOnly := range []bool{false, true} {
++		var param any
++		events := []string{`{"type":"response.created","response":{"id":"resp_fixture"}}`}
++		if !terminalOnly {
++			for range 2 {
++				events = append(events, `{"type":"response.output_item.done","item":`+replayFixture+`}`)
++			}
++		}
++		events = append(events, `{"type":"response.completed","response":{"output":[`+replayFixture+`]}}`)
++		open := map[int64]bool{}
++		seen := map[int64]bool{}
++		carriers := 0
++		for _, event := range events {
++			for _, chunk := range ConvertCodexResponseToClaude(context.Background(), "gpt-6.1-sol", nil, nil, []byte("data: "+event), &param) {
++				for _, line := range strings.Split(string(chunk), "\n") {
++					if !strings.HasPrefix(line, "data: ") {
++						continue
++					}
++					data := ojson.Parse(strings.TrimPrefix(line, "data: "))
++					idx := data.Get("index").Int()
++					switch data.Get("type").String() {
++					case "content_block_start":
++						if seen[idx] {
++							t.Fatal("block index reused")
++						}
++						open[idx], seen[idx] = true, true
++					case "content_block_delta":
++						if !open[idx] {
++							t.Fatal("delta outside an open block")
++						}
++						if data.Get("delta.type").String() == "signature_delta" {
++							if string(decodeCodexWebReplay(data.Get("delta.signature").String())) != replayFixture {
++								t.Fatal("stream carrier changed")
++							}
++							carriers++
++						}
++					case "content_block_stop":
++						if !open[idx] {
++							t.Fatal("stop outside an open block")
++						}
++						delete(open, idx)
++					}
++				}
++			}
++		}
++		if len(open) != 0 || carriers != 1 {
++			t.Fatalf("unbalanced/duplicate search state: %d/%d", len(open), carriers)
++		}
++	}
++}

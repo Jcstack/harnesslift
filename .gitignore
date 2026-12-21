@@ -42,6 +42,8 @@
 !AUTO_MODE.md
 !QUOTA_RECOVERY.md
 !PLAN.md
+!PLAN_COVERAGE.md
+!REASONING_MODES.md
 !CACHE_AUDIT.md
 !SESSION_AUDIT.md
 !MCP_NAMING.md
@@ -54,6 +56,7 @@
 !pinned_download.py
 !install.sh
 !launcher.py
+!reasoning_modes.py
 !model_helper.py
 !diagnostics.py
 !upstream_links.py
@@ -200,3 +203,11 @@
 !.github/workflows/tls-bootstrap-observation.yml
 !.github/workflows/upstream-trace-link.yml
 !upstream/patches/empty-text-boundary.patch
+!upstream/patches/v8.1.33-executor.patch
+!upstream/patches/v8.1.33-handlers.patch
+!upstream/patches/v8.1.33-messages.patch
+!upstream/patches/v8.1.33-modes.patch
+!build_runtime.py
+!controller_store.py
+!upstream/CLIProxyAPI-LICENSE
+!quota_transition.py

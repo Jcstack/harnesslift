@@ -1,5 +1,22 @@
 # Ingress and original-listener migration
 
+## Implemented boundary on 2026-12-21
+
+The [versioned installer](RUNTIME.md#upgrade-and-rollback) addresses the
+controller publication problem described below. The TLS ingress now verifies
+origin identity and enforces a per-generation capability snapshot. It can
+pause new managed admissions and account for the inner hop while an account
+change drains. Compatible translator upgrades preserve the listener.
+[Controller tests](tests/test_controller_store.py) and
+[ingress tests](gateway/admission_test.go) exercise those boundaries.
+
+There is no cooperative socket transfer from an already running legacy
+listener. A new process cannot take another process's listening socket with
+the current protocol. The supported legacy migration is an idle upgrade.
+The remaining socket-owner design below is an acceptance plan.
+
+## Original proposal
+
 This is an implementation and acceptance plan, not an enabled migration. The
 running Claude clients, original service and managed ingress are not restarted
 by this document. Claude Code remains the harness, and interrupted tool calls

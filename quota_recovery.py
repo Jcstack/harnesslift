@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import hashlib
+import hmac
 import http.client
 import json
 import math
@@ -53,11 +55,76 @@ class ProbeLedgerError(RuntimeError):
     """Automatic recovery cannot safely establish its previous probe time."""
 
 
-def _loopback_usage(port: int, token: str, account: str) -> dict:
+def _automatic_policy_path(root: Path) -> Path:
+    folder = root / "runtime-quota"
+    path = folder / "automatic-usage-proxy.json"
+    if folder.is_symlink() or path.is_symlink():
+        raise RuntimeError("Unsafe automatic usage proxy configuration")
+    return path
+
+
+def _automatic_proxy(root: Path) -> dict | None:
+    path = _automatic_policy_path(root)
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    value = json.loads(_private_text(path, 2048), object_pairs_hook=_unique_json_pairs)
+    if (not isinstance(value, dict) or set(value) != {"port", "pid", "owner", "peer_sha256"}
+            or type(value["port"]) is not int or not 1 <= value["port"] <= 65535
+            or type(value["pid"]) is not int or not 1 < value["pid"] < 2**31
+            or not runtime_bundle.valid_identity(value["owner"])
+            or not runtime_bundle.valid_identity(value["peer_sha256"])):
+        raise RuntimeError("Invalid automatic usage proxy policy")
+    return value
+
+
+def _check_automatic_owner(policy: dict) -> None:
+    import process_identity
+    if (launcher.listener_pids(policy["port"]) != {policy["pid"]}
+            or not process_identity.matches(policy["pid"], policy["owner"])):
+        raise RuntimeError("Trusted local proxy instance changed. No usage request was sent")
+
+
+def configure_automatic_proxy(root: Path, port: int | None, peer: str | None) -> None:
+    """Persist an explicit process instance and independently verified TLS pin."""
+    import process_identity
+    with accounts.switch_lock(root):
+        path = _automatic_policy_path(root)
+        if port is None and peer is None:
+            path.unlink(missing_ok=True)
+            return
+        if type(port) is not int or not 1 <= port <= 65535 or not runtime_bundle.valid_identity(peer):
+            raise ValueError("Choose a valid loopback port and an independent lowercase SHA-256 certificate pin")
+        owners = launcher.listener_pids(port)
+        if len(owners) != 1:
+            raise RuntimeError("Automatic quota recovery requires one verifiable loopback proxy process")
+        pid = next(iter(owners))
+        policy = {"port": port, "pid": pid, "owner": process_identity.stamp(pid), "peer_sha256": peer}
+        _check_automatic_owner(policy)
+        runtime_bundle.private_dir(path.parent)
+        runtime_bundle.write_file(path, runtime_bundle.canonical(policy), 0o600)
+        if os.name == "nt":
+            import windows_acl
+            windows_acl.lock([path])
+
+
+def automatic_proxy_status(root: Path) -> str:
+    try:
+        policy = _automatic_proxy(root)
+        if policy is None:
+            return "direct"
+        _check_automatic_owner(policy)
+        return "process_bound_tls_pin_required"
+    except (OSError, ValueError, RuntimeError):
+        return "blocked"
+
+
+def _loopback_usage(port: int, token: str, account: str, *, policy: dict | None = None) -> dict:
     """Read the fixed usage endpoint through an explicitly selected local proxy.
 
-    This path is only available to the on-demand command. It never uses
-    environment-selected proxies or falls back to direct networking.
+    Automatic use requires an additional process binding and leaf certificate
+    pin. No environment-selected proxy or direct fallback is allowed.
     """
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Invalid loopback proxy port")
@@ -74,7 +141,18 @@ def _loopback_usage(port: int, token: str, account: str) -> dict:
         raise RuntimeError("Verified usage TLS is required")
     connection = http.client.HTTPSConnection("127.0.0.1", port, timeout=12, context=context)
     try:
+        if policy is not None:
+            if policy["port"] != port:
+                raise RuntimeError("Proxy port changed")
+            _check_automatic_owner(policy)
         connection.set_tunnel(USAGE_HOST, 443)
+        if policy is not None:
+            connection.connect()
+            connection.auto_open = 0
+            _check_automatic_owner(policy)
+            cert = connection.sock.getpeercert(binary_form=True) if connection.sock else None
+            if not cert or not hmac.compare_digest(hashlib.sha256(cert).hexdigest(), policy["peer_sha256"]):
+                raise RuntimeError("Unexpected usage service certificate. No credentials were sent")
         connection.request("GET", USAGE_PATH, headers={"Host": USAGE_HOST,
             "Authorization": "Bearer " + token, "Chatgpt-Account-Id": account,
             "User-Agent": "claude-codex-http-bridge", "Cache-Control": "no-cache",
@@ -296,7 +374,10 @@ def recover_once(root: Path, *, attempts: dict | None = None, now: float | None 
         if not isinstance(token, str) or not token or not isinstance(account, str) or not account:
             return {"status": "usage_unavailable"}
         try:
-            if usage_proxy_port is None:
+            policy = _automatic_proxy(root) if attempts is not None else None
+            if policy is not None:
+                usage = _loopback_usage(policy["port"], token, account, policy=policy)
+            elif usage_proxy_port is None:
                 usage = accounts.request_json(USAGE_URL, headers={"Authorization": "Bearer " + token,
                     "Chatgpt-Account-Id": account, "User-Agent": "claude-codex-http-bridge",
                     "Cache-Control": "no-cache", "Pragma": "no-cache"}, timeout=12)
@@ -359,6 +440,10 @@ def _watch_owned(root: Path, directory: Path, wait) -> int:
     """Run the loop while the caller owns the monitor lock."""
     attempts = {}
     ledger_ready = False
+    cooperative = {}
+    if "_harnesslift_controller" in sys.modules:
+        import quota_transition
+        cooperative = quota_transition.identity(root)
     while True:
         state = launcher.read_state(root / "runtime")
         if state is None or not launcher.state_is_live(root / "runtime", state):
@@ -377,7 +462,15 @@ def _watch_owned(root: Path, directory: Path, wait) -> int:
         except (OSError, RuntimeError, ValueError):
             result = {"status": "check_unavailable"}
         runtime_bundle.write_file(directory / "status.json", runtime_bundle.canonical(
-            {**result, "checked_at": time.time(), "monitor_pid": os.getpid(), "monitor_protocol": MONITOR_PROTOCOL}), 0o600)
+            {**result, **cooperative, "checked_at": time.time(), "monitor_pid": os.getpid(), "monitor_protocol": MONITOR_PROTOCOL}), 0o600)
+        if cooperative:
+            try:
+                if quota_transition.yield_if_ready(root, *watch_environment()):
+                    return 0
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                # A malformed proposal or failed child must never take down
+                # an otherwise functional quota observer.
+                pass
         wait(POLL_SECONDS)
 
 
@@ -408,6 +501,14 @@ def watch_wait(root: Path) -> int:
     return 1
 
 
+def watch_environment() -> tuple[dict, dict]:
+    environment = {name: os.environ[name] for name in ("PATH", "HOME", "SYSTEMROOT", "WINDIR", "COMSPEC",
+        "PATHEXT", "LOCALAPPDATA", "APPDATA", "USERPROFILE", "TMPDIR", "TEMP", "TMP", "LANG") if name in os.environ}
+    options = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+               if platform.system() == "Windows" else {"start_new_session": True})
+    return environment, options
+
+
 def ensure_watch(root: Path) -> None:
     entry = root / "quota_recovery.py"
     if not entry.is_file() or entry.is_symlink():
@@ -418,10 +519,7 @@ def ensure_watch(root: Path) -> None:
         accounts.Management(root)
     except (OSError, RuntimeError, ValueError):
         return
-    environment = {name: os.environ[name] for name in ("PATH", "HOME", "SYSTEMROOT", "WINDIR", "COMSPEC",
-        "PATHEXT", "LOCALAPPDATA", "APPDATA", "USERPROFILE", "TMPDIR", "TEMP", "TMP", "LANG") if name in os.environ}
-    options = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
-               if platform.system() == "Windows" else {"start_new_session": True})
+    environment, options = watch_environment()
     subprocess.Popen([sys.executable, "-I", str(entry), "watch", "--root", str(root)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         env=environment, cwd=root, **options)
@@ -491,12 +589,33 @@ def monitor_status(root: Path) -> dict:
 
 def main(arguments: list[str], *, root: Path) -> int:
     parser = argparse.ArgumentParser(prog="claude-codex quota")
-    parser.add_argument("action", choices=("recover", "status"))
+    parser.add_argument("action", choices=("recover", "status", "handoff", "proxy-status", "proxy-enable", "proxy-disable"))
     parser.add_argument("--usage-proxy-port", type=int, metavar="PORT",
-                        help="For this recovery only, use an HTTP CONNECT proxy on 127.0.0.1:PORT")
+                        help="Select a local HTTP CONNECT proxy for this recovery or explicit proxy enrollment")
+    parser.add_argument("--peer-sha256", help="Independently verified leaf certificate hash for automatic usage checks")
     options = parser.parse_args(arguments)
+    if options.action == "proxy-enable":
+        if options.usage_proxy_port is None or options.peer_sha256 is None:
+            parser.error("proxy-enable requires --usage-proxy-port and --peer-sha256")
+        configure_automatic_proxy(root, options.usage_proxy_port, options.peer_sha256)
+        print("Automatic usage checks require this proxy process and a matching TLS certificate.")
+        return 0
+    if options.peer_sha256 is not None:
+        parser.error("--peer-sha256 is only available for proxy-enable")
     if options.usage_proxy_port is not None and (options.action != "recover" or not 1 <= options.usage_proxy_port <= 65535):
         parser.error("--usage-proxy-port requires recover and a port between 1 and 65535")
+    if options.action == "handoff":
+        import quota_transition
+        acquired = quota_transition.request(root)
+        print(json.dumps({"handoff": "lock_acquired" if acquired else "incumbent_retained"}))
+        return 0 if acquired else 1
+    if options.action == "proxy-disable":
+        configure_automatic_proxy(root, None, None)
+        print("Restored direct automatic usage checks.")
+        return 0
+    if options.action == "proxy-status":
+        print(json.dumps({"automatic_usage_route": automatic_proxy_status(root)}))
+        return 0
     if options.action == "status":
         print(json.dumps(monitor_status(root)))
         return 0
@@ -512,6 +631,9 @@ if __name__ == "__main__":
         root = Path(sys.argv[3]).resolve()
         if sys.argv[1] == "watch":
             raise SystemExit(watch(root))
+        if sys.argv[1] == "watch-successor":
+            import quota_transition
+            raise SystemExit(quota_transition.successor(root, monitor_lock, _watch_owned))
         if sys.argv[1] == "watch-wait":
             raise SystemExit(watch_wait(root))
     raise SystemExit(2)

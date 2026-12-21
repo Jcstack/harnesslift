@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -12,32 +13,34 @@ import platform
 import secrets
 import shlex
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
 import zipfile
 
+import controller_store
 import pinned_download
+import runtime_bundle
+from runtime_bundle import ORIGIN_VERSION as VERSION
 
-
-VERSION = "8.0.46"
 COMMAND_NAMES = ("harnesslift", "claude-codex")
 ASSETS = {
-    ("Darwin", "arm64"): ("darwin_aarch64", "f9cdb85ccd70602ce084ad0aa8576a057a5e7dd8ff63a64b229cd145c5e6652b"),
-    ("Darwin", "x86_64"): ("darwin_amd64", "bf8ba3bd1990e115bfba6f61a93d83233974a5457540ebdd03df69d142f14efb"),
-    ("Linux", "aarch64"): ("linux_aarch64", "07b792e0d2eedb46fcb6c9d1eda913b4c53413076a03199346a85a573fd00de7"),
-    ("Linux", "x86_64"): ("linux_amd64", "471f5235c501c19d3dec85c06e7612f0fe5ce3f823ef75331c2097aad8ed3c62"),
-    ("Windows", "arm64"): ("windows_aarch64", "83ede8ad3f97d9c8c09aa8097c432c9e377f7f5566f7ffbc10a9d9f74e07504c"),
-    ("Windows", "x86_64"): ("windows_amd64", "b203fe25bb90ad94dc3a4936bf49d08f0c7eca1a2fc6c923d0b9eca59557c67b"),
+    ("Darwin", "arm64"): ("darwin_aarch64", "8d492d38b79cd442cdb7898412b11d06fb515985855a6f4707959061728a9038"),
+    ("Darwin", "x86_64"): ("darwin_amd64", "501bb69d9a5e07b344b8af2287b963ddcaef9af88f58051df162a02c80d2845d"),
+    ("Linux", "aarch64"): ("linux_aarch64", "09468b9fc69985a8beebfcfc3954b891c93c1de52093b3f99b4cd4da0fb70171"),
+    ("Linux", "x86_64"): ("linux_amd64", "a996a1489b2feeab76556dc4c18e9dfc138db37e54298fb4e67b726d23c57e2a"),
+    ("Windows", "arm64"): ("windows_aarch64", "d24a4fed0da9cd0bbae9e233bf6f46f691ce5785cb302cdff001e9f9391fe012"),
+    ("Windows", "x86_64"): ("windows_amd64", "d9215fb4baa2846c875f6ca26f22e6312533a19abbe09e58b59e8fbe992845d5"),
 }
 # Official asset IDs belong to VERSION; the SHA-256 pins remain authoritative.
 ASSET_API_IDS = {
-    ("Darwin", "arm64"): 684707228,
-    ("Darwin", "x86_64"): 684709969,
-    ("Linux", "aarch64"): 684706358,
-    ("Linux", "x86_64"): 684707703,
-    ("Windows", "arm64"): 684711415,
-    ("Windows", "x86_64"): 684710145,
+    ("Darwin", "arm64"): 911459586,
+    ("Darwin", "x86_64"): 911467375,
+    ("Linux", "aarch64"): 911459334,
+    ("Linux", "x86_64"): 911459870,
+    ("Windows", "arm64"): 911465035,
+    ("Windows", "x86_64"): 911459247,
 }
 SOURCE = Path(__file__).resolve().parent
 INSTALL_MARKER = ".claude-codex-http-bridge-install"
@@ -50,7 +53,7 @@ def private_dir(path: Path) -> None:
     path.chmod(0o700)
 
 
-def install_root(path: Path) -> None:
+def check_root(path: Path) -> None:
     marker = path / INSTALL_MARKER
     if path.is_symlink():
         raise RuntimeError(f"Refusing symlinked installation root: {path}")
@@ -60,11 +63,16 @@ def install_root(path: Path) -> None:
         if any(path.iterdir()):
             if marker.is_symlink() or not marker.is_file() or marker.read_text() != "claude-codex-http-bridge\n":
                 raise RuntimeError(f"Refusing to change an unrelated nonempty directory: {path}")
+    if marker.is_file() and platform.system() != "Windows" and marker.stat().st_mode & 0o777 != 0o600:
+        raise RuntimeError("Installation marker must have 0600 permissions")
+
+
+def install_root(path: Path) -> None:
+    check_root(path)
+    marker = path / INSTALL_MARKER
     private_dir(path)
     if not marker.exists():
         write_file(marker, b"claude-codex-http-bridge\n", 0o600)
-    elif platform.system() != "Windows" and marker.stat().st_mode & 0o777 != 0o600:
-        raise RuntimeError(f"Installation marker must have 0600 permissions: {marker}")
 
 
 def write_file(path: Path, content: bytes, mode: int) -> None:
@@ -126,8 +134,17 @@ def install_proxy(root: Path, offline: Path | None) -> None:
     checksum = root / "proxy.sha256"
     if proxy.is_symlink() or checksum.is_symlink():
         raise RuntimeError("Refusing symlinked proxy binary or checksum")
-    if proxy.is_file() and checksum.is_file() and file_hash(proxy) == checksum.read_text().strip():
-        return
+    version_file = root / "origin-version.json"
+    if version_file.is_symlink():
+        raise RuntimeError("Refusing a symlinked origin version record")
+    if proxy.is_file() and checksum.is_file() and version_file.is_file() and offline is None:
+        current = file_hash(proxy)
+        try:
+            saved = json.loads(version_file.read_bytes()) if version_file.stat().st_size <= 2048 else None
+        except ValueError:
+            saved = None
+        if saved == {"version": VERSION, "sha256": current} and current == checksum.read_text().strip():
+            return
     archive = verified_archive(root, offline)
     if windows:
         with zipfile.ZipFile(archive) as package:
@@ -151,7 +168,23 @@ def install_proxy(root: Path, offline: Path | None) -> None:
                 with license_stream:
                     write_file(root / "UPSTREAM-LICENSE", license_stream.read(), 0o600)
     write_file(proxy, binary, 0o700)
-    write_file(checksum, (hashlib.sha256(binary).hexdigest() + "\n").encode(), 0o600)
+    digest = hashlib.sha256(binary).hexdigest()
+    write_file(checksum, (digest + "\n").encode(), 0o600)
+    write_file(version_file, (json.dumps({"version": VERSION, "sha256": digest}) + "\n").encode(), 0o600)
+
+
+def stage_reviewed_origin(root: Path, bundle: Path) -> None:
+    """Use the same verified binary for the isolated origin and translator."""
+    manifest, _ = runtime_bundle.verify(bundle)
+    spec = manifest["binaries"]["proxy"]
+    content = (bundle / spec["file"]).read_bytes()
+    if hashlib.sha256(content).hexdigest() != spec["sha256"]:
+        raise RuntimeError("The reviewed origin changed while staging it")
+    write_file(root / "bin" / spec["file"], content, 0o700)
+    write_file(root / "UPSTREAM-LICENSE", (SOURCE / "upstream" / "CLIProxyAPI-LICENSE").read_bytes(), 0o600)
+    write_file(root / "proxy.sha256", (spec["sha256"] + "\n").encode(), 0o600)
+    write_file(root / "origin-version.json", runtime_bundle.canonical(
+        {"version": VERSION, "sha256": spec["sha256"]}), 0o600)
 
 
 def install_config(root: Path) -> None:
@@ -270,6 +303,109 @@ def add_windows_user_path(bin_dir: Path) -> None:
     ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 1000, ctypes.byref(result))
 
 
+CONTROLLER_SOURCES = (
+    "accounts", "api_profile", "autostart", "bridge_models", "cache_observation", "capabilities",
+    "codex_usage", "desktop_adapter", "desktop_scope", "desktop_windows", "diagnostics", "launcher",
+    "mcp_definition_audit", "mcp_name_audit", "model_helper", "native_client", "native_services",
+    "native_tools", "pinned_download", "process_identity", "quota_recovery", "quota_transition", "reasoning_modes",
+    "rolling_runtime", "runtime_bundle", "session_audit", "session_models", "statusline_adapter",
+    "upstream_links", "webfetch_pdf_guard", "windows_acl",
+)
+
+
+def controller_files() -> dict[str, bytes]:
+    files = {name + ".py": (SOURCE / (name + ".py")).read_bytes() for name in CONTROLLER_SOURCES}
+    files["runtime-source-lock.json"] = runtime_bundle.canonical(runtime_bundle.source_lock())
+    files["requirements-capabilities.lock"] = (SOURCE / "requirements-capabilities.lock").read_bytes()
+    return files
+
+
+def require_idle(root: Path) -> None:
+    """An installer never stops, restarts, or assumes ownership of a listener."""
+    for path in (root / "accounts" / "switch.pending", root / "runtime-managed" / "account.hold"):
+        if path.is_symlink() or path.exists():
+            raise RuntimeError("An account change is pending. Recover it before installing")
+    for name in ("runtime", "runtime-api", "runtime-managed"):
+        directory = root / name
+        state = directory / "service.json"
+        if directory.is_symlink() or state.is_symlink() or state.exists():
+            raise RuntimeError("Recorded service state found. Finish sessions and stop the bridge before installing")
+
+
+@contextmanager
+def rollback_files(paths: list[Path], temporary: Path):
+    """Restore owned flat files after a failed cold migration or publication."""
+    saved = []
+    for index, path in enumerate(dict.fromkeys(paths)):
+        if path.is_symlink() or path.exists() and not path.is_file():
+            raise RuntimeError("Unsafe installation file. Move the conflicting entry first")
+        backup = None
+        if path.is_file():
+            backup = temporary / ("backup-" + str(index))
+            shutil.copyfile(path, backup)
+            backup.chmod(0o600)
+        saved.append((path, backup, path.stat().st_mode & 0o777 if backup else 0))
+    try:
+        yield
+    except BaseException:
+        for path, backup, mode in reversed(saved):
+            if backup is None:
+                path.unlink(missing_ok=True)
+            elif not path.is_file() or file_hash(path) != file_hash(backup):
+                write_file(path, backup.read_bytes(), mode)
+        raise
+
+
+def publish_install(root: Path, bin_dir: Path, replace: bool, bundle: Path | None, temporary: Path) -> None:
+    import accounts
+    import autostart
+    import launcher
+    import windows_acl
+
+    install_root(root)
+    if os.name == "nt":
+        windows_acl.lock([root])
+    with autostart.operation_lock(root), accounts.switch_lock(root), \
+            launcher.service_lock(root=root), launcher.service_lock("api", root=root):
+        require_idle(root)
+        preflight_commands(root, bin_dir, replace)
+        previous = runtime_bundle.selected(root)
+        if bundle is None and previous:
+            raise RuntimeError("A managed runtime is already selected")
+        for name in ("auth", "bin"):
+            runtime_bundle.private_dir(root / name)
+        files = controller_files()
+        generation = controller_store.stage(root, files)
+        binary = "bin/cli-proxy-api" + (".exe" if os.name == "nt" else "")
+        stock = (binary, "UPSTREAM-LICENSE", "proxy.sha256", "origin-version.json")
+        mutable = [root / name for name in (*files, *stock, "run-claude-codex.sh", "_harnesslift_controller.py",
+                   controller_store.INDEX, "runtime-selected.json", "runtime-previous.json")]
+        if not (root / "config.yaml").exists():
+            mutable.append(root / "config.yaml")
+        mutable.extend(command_spec(root, bin_dir, name=name)[0] for name in COMMAND_NAMES)
+        with rollback_files(mutable, temporary):
+            install_config(root)
+            if bundle is not None:
+                identity = runtime_bundle.activate(root, bundle)
+                prior = previous[2] if previous else None
+                if identity != prior:
+                    runtime_bundle.write_history(root, runtime_bundle.history_transition(identity, prior))
+            for name in stock:
+                write_file(root / name, (temporary / name).read_bytes(), 0o700 if name == binary else 0o600)
+            for name, data in files.items():
+                if not name.endswith(".py"):
+                    write_file(root / name, data, 0o600)
+            write_file(root / "run-claude-codex.sh", (SOURCE / "run-claude-codex.sh").read_bytes(), 0o700)
+            controller_store.install_entries(root, files)
+            controller_store.publish(root, generation)
+            install_commands(root, bin_dir, replace)
+            if os.name == "nt":
+                paths = [root, *root.rglob("*")]
+                if any(path.is_symlink() for path in paths):
+                    raise RuntimeError("Refusing symlink inside the Windows installation root")
+                windows_acl.lock(paths)
+
+
 def main() -> None:
     if sys.version_info < (3, 10):
         raise RuntimeError("Python 3.10 or newer is required")
@@ -279,42 +415,67 @@ def main() -> None:
                     if windows else Path.home() / ".local" / "share") / "claude-codex-http-bridge"
     parser.add_argument("--root", type=Path, default=default_root)
     parser.add_argument("--bin-dir", type=Path, help="Windows default: ROOT/bin; POSIX default: ~/.local/bin")
-    parser.add_argument("--archive", type=Path, help="Use a local release archive with the same pinned SHA-256")
+    parser.add_argument("--archive", type=Path, help="Select the pinned stock origin from a local archive instead of the reviewed origin")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--runtime-bundle", type=Path, help="Use a trusted local build for this source revision")
+    group.add_argument("--source-archive", type=Path, help="Use the pinned source tarball for the local build")
+    group.add_argument("--upstream-only", action="store_true", help="Explicit stock-only install without managed protections")
+    group.add_argument("--controllers-only", action="store_true", help="Atomically select compatible Python controller sources")
+    group.add_argument("--rollback-controller", action="store_true", help="Return to the prior compatible controller selection")
     parser.add_argument("--replace-command", action="store_true", help="Replace conflicting harnesslift or claude-codex commands")
     args = parser.parse_args()
     root = args.root.expanduser().absolute()
+    if args.controllers_only or args.rollback_controller:
+        if args.archive or args.replace_command or args.bin_dir:
+            parser.error("Controller selection changes only the named installation root")
+        check_root(root)
+        if not (root / controller_store.INDEX).is_file():
+            raise RuntimeError("A versioned installation is required. Install while idle first")
+        import accounts
+        import autostart
+        import launcher
+        if os.name == "nt":
+            import windows_acl
+            windows_acl.verify([root], protected=True)
+        with autostart.operation_lock(root), accounts.switch_lock(root), \
+                launcher.service_lock(root=root), launcher.service_lock("api", root=root):
+            controller_store.switch_compatible(root, None if args.rollback_controller else controller_files())
+        print("Controller selected for new processes. Existing clients and listeners were left running.")
+        return
     bin_dir = (args.bin_dir.expanduser().absolute() if args.bin_dir else
                root / "bin" if windows else Path.home() / ".local" / "bin")
     if windows and bin_dir != root / "bin":
         raise RuntimeError("On Windows, the command directory must be ROOT/bin so it stays under the private ACL")
     preflight_commands(root, bin_dir, args.replace_command)
-    install_root(root)
-    if windows:
-        import windows_acl
-        windows_acl.lock([root])
-    private_dir(root / "auth")
-    private_dir(root / "bin")
-    if windows:
-        windows_acl.lock([root / "auth", root / "bin"])
-    for filename in ("bridge_models.py", "model_helper.py", "mcp_definition_audit.py", "launcher.py", "diagnostics.py", "upstream_links.py", "pinned_download.py", "session_audit.py", "mcp_name_audit.py", "session_models.py", "cache_observation.py", "statusline_adapter.py", "codex_usage.py",
-                     "api_profile.py", "accounts.py", "autostart.py", "process_identity.py", "quota_recovery.py", "rolling_runtime.py", "runtime_bundle.py", "capabilities.py",
-                     "native_client.py", "native_services.py", "native_tools.py", "requirements-capabilities.lock",
-                     "desktop_adapter.py", "desktop_scope.py", "desktop_windows.py",
-                     "webfetch_pdf_guard.py",
-                     "windows_acl.py", "run-claude-codex.sh"):
-        write_file(root / filename, (SOURCE / filename).read_bytes(), 0o700)
-    import runtime_bundle
-    write_file(root / "runtime-source-lock.json", runtime_bundle.canonical(runtime_bundle.source_lock()), 0o600)
-    install_proxy(root, args.archive)
-    install_config(root)
-    install_commands(root, bin_dir, args.replace_command)
-    if windows:
-        paths = [root, *root.rglob("*")]
-        if any(path.is_symlink() for path in paths):
-            raise RuntimeError("Refusing symlink inside the Windows installation root")
-        windows_acl.lock(paths)
-        if args.bin_dir is None:
-            add_windows_user_path(bin_dir)
+    check_root(root)
+    require_idle(root)
+    if args.upstream_only and runtime_bundle.selection_snapshot(root) is not None:
+        raise RuntimeError("An existing managed installation cannot be downgraded implicitly")
+    with tempfile.TemporaryDirectory(prefix="harnesslift-install-") as directory:
+        temporary = Path(directory).resolve()
+        bundle = args.runtime_bundle
+        if not args.upstream_only:
+            if bundle is None:
+                import build_runtime
+                bundle = temporary / "reviewed"
+                build_runtime.build(bundle, source_archive=args.source_archive)
+            runtime_bundle.verify(bundle)
+        # Finish external downloads, checksum checks and extraction before
+        # entering the local publication locks or touching existing commands.
+        private_dir(temporary / "bin")
+        if bundle is not None and args.archive is None:
+            stage_reviewed_origin(temporary, bundle)
+        else:
+            install_proxy(temporary, args.archive)
+            if bundle:
+                print("Using the explicitly selected stock origin. Direct API calls lack reviewed guards.", file=sys.stderr)
+        publish_install(root, bin_dir, args.replace_command, bundle, temporary)
+    if windows and args.bin_dir is None:
+        add_windows_user_path(bin_dir)
+    if args.upstream_only:
+        print("Stock-only install. Managed stream guards and Persistent are unavailable.", file=sys.stderr)
+    else:
+        print("Reviewed translator and TLS ingress selected for new subscription sessions.")
     print(f"Installed: {bin_dir / ('harnesslift.cmd' if windows else 'harnesslift')}")
     print("Compatibility command: claude-codex (same installation and accounts)")
     if windows:
@@ -325,6 +486,6 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, RuntimeError, tarfile.TarError, zipfile.BadZipFile, KeyError) as error:
+    except (OSError, RuntimeError, tarfile.TarError, zipfile.BadZipFile, KeyError, ValueError, subprocess.SubprocessError) as error:
         print(f"Install failed: {error}", file=sys.stderr)
         raise SystemExit(1) from None

@@ -49,7 +49,9 @@ def summary(origin, *backends):
 class TraceLinkFixtureTests(unittest.TestCase):
     def test_observer_patch_is_in_the_reviewed_source_profile(self):
         import runtime_bundle
-        self.assertIn("codex-upstream-link-candidate.patch", runtime_bundle.PATCHES)
+        self.assertTrue(runtime_bundle.supports_modes(runtime_bundle.source_lock()))
+        executor_patch = runtime_bundle.SOURCE / "upstream/patches/v8.1.33-executor.patch"
+        self.assertIn("codex_upstream_link.go", executor_patch.read_text(encoding="utf-8"))
 
     def test_diagnostics_collects_links_without_reading_accounts_or_keys(self):
         with tempfile.TemporaryDirectory() as temporary:

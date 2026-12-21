@@ -14,7 +14,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7bdcb5" alt="MIT license"></a>
 </p>
 
-Keep Claude Code as your coding harness: its terminal, local tools, permissions, MCP servers, skills, hooks, and subagents. HarnessLift translates model requests through a private local HTTP bridge to the Codex backend. Claude Code executes the work; Codex supplies the model.
+Keep Claude Code as your coding harness: its terminal, local tools, permissions, MCP servers, skills, hooks, and subagents. HarnessLift translates model requests through a private local HTTP bridge to the Codex backend. Claude Code executes the work with a Codex-backed model.
 
 For developers who already have Codex access in their ChatGPT account and want to keep Claude Code's local workflow.
 
@@ -46,7 +46,7 @@ Claude Code  →  private local HTTP bridge  →  Codex / OpenAI
 
 ## Quick start
 
-You need [Claude Code](https://code.claude.com/docs/en/setup) on `PATH`, Python 3.10+, and a ChatGPT account with Codex access. macOS/Linux also need `bash` and `lsof`; Windows requires Windows 10 1809+ / Server 2019+ and NTFS. [Full requirements](USAGE.md#requirements).
+You need [Claude Code](https://code.claude.com/docs/en/setup) on `PATH`, Python 3.10+, Git, and a ChatGPT account with Codex access. The default build uses Go 1.26.10+ or downloads a verified temporary Go 1.27.5 toolchain. macOS/Linux also need `bash` and `lsof`. On macOS install the Command Line Tools. Windows requires Windows 10 1809+ / Server 2019+ and NTFS. [Full requirements](USAGE.md#requirements).
 
 ### macOS / Linux / WSL
 
@@ -74,9 +74,19 @@ harnesslift
 
 Inside Claude Code, use `/model` to choose a model and `/effort` to choose an offered effort. To select a model at launch, run `harnesslift --model MODEL_ID` with an ID from `harnesslift models`. The default follows the launcher's supported Sol-family preference; new model availability also depends on upstream registry and capability support. [Model selection and subagents](USAGE.md#quick-start).
 
-The installer verifies a pinned [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) release and installs **both** `harnesslift` and `claude-codex`. It refuses unrelated command conflicts before installation writes. The original `claude` command keeps its own settings. OAuth happens in your browser; credentials stay in the private local installation.
+The default installer verifies the [CLIProxyAPI v8.1.33](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.33) source, applies the reviewed patches and builds both local services. It installs `harnesslift` and `claude-codex` together. It checks command conflicts before writing installation files. OAuth happens in your browser. The original `claude` command keeps its settings.
 
-**Already running the old version?** Keep using `claude-codex`. This rebrand does not require a session restart or account migration. Install source updates only after dependent sessions and background tasks finish: controller installation is not an atomic live update. [Upgrade boundaries](USAGE.md#install).
+**Upgrading an existing installation** — Finish dependent sessions and background tasks before the first migration. A Git update does not change a running service. See the [build, upgrade and rollback instructions](RUNTIME.md#build-and-install).
+
+## Persistent and Ultra
+
+```bash
+harnesslift --persistent             # GPT-6.3 Astra with a 24-hour budget
+harnesslift --ultra                  # Claude workflows at the catalog's multi-agent effort
+harnesslift --model gpt-6.2-sol --effort max
+```
+
+`--persistence` and `--effort persistent` select the same Persistent mode. Ultra also accepts `--effort ultra`. The selected account's catalog must support the request. Claude Code manages local delegation and permissions. Its native `/effort` menu is unchanged. [Mapping, client checks and limits](REASONING_MODES.md).
 
 ## What is available?
 
@@ -93,7 +103,7 @@ The installer verifies a pinned [CLIProxyAPI](https://github.com/router-for-me/C
 | Accounts and recovery | Staged local account selection, quota checks, managed service recovery; in-flight requests and atomic publication have limits | [Accounts](ACCOUNTS.md), [Operations](OPERATIONS.md) |
 | Direct OpenAI API key | Separate pilot route with project billing; live validation remains outstanding | [API route](API_ROUTE_RESEARCH.md) |
 
-The fresh installer downloads the pinned upstream proxy. Runtime extensions and optional packages are separate steps; cloning this repository does not activate every capability in the table. Provider-hosted Claude features such as Remote Control have their own account requirements. See the [capability audit](CAPABILITY_AUDIT.md) for boundaries and evidence.
+A fresh install includes the reviewed runtime. Native tools, account setup and experimental features have separate activation steps. Provider-hosted Claude features such as Remote Control have their own account requirements. See the [capability audit](CAPABILITY_AUDIT.md) for boundaries and evidence.
 
 ## Useful commands
 
@@ -103,6 +113,8 @@ harnesslift models                  Inspect eligible catalog metadata
 harnesslift usage                   Read subscription usage when available
 harnesslift bridge status           Inspect the private local service
 harnesslift account list            List staged local accounts
+harnesslift account reauth          Renew the selected bridge login in your browser
+harnesslift diagnostics --summary   Show aggregate failure categories by layer
 harnesslift --resume SESSION_ID     Resume using current route settings
 harnesslift tools status            Inspect optional native capabilities
 ```
@@ -148,7 +160,7 @@ This is a local bridge to a cloud model, so prompts and relevant tool results re
 | [Usage and installation](USAGE.md) | [Runtime and reviewed patches](RUNTIME.md) |
 | [Compatibility matrix](COMPATIBILITY.md) | [Model versus harness evidence](MODEL_HARNESS_EVIDENCE.md) |
 | [Troubleshooting and operations](OPERATIONS.md) | [Streaming investigation](STREAMING.md) |
-| [Current plan](PLAN.md) | [Community review](COMMUNITY_REVIEW.md) |
+| [Current plan](PLAN.md) and [coverage by item](PLAN_COVERAGE.md) | [Community review](COMMUNITY_REVIEW.md) |
 | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md) |
 
 ## Credits and license

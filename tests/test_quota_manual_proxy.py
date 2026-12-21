@@ -1,6 +1,7 @@
 """Test an explicit loopback proxy using synthetic TLS and credentials only."""
 
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -90,6 +91,8 @@ class ProxyHandler(socketserver.BaseRequestHandler):
             self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             with self.server.context.wrap_socket(self.request, server_side=True) as stream:
                 request = read_headers(stream)
+                if not request:
+                    return  # A certificate-pin refusal closes the TLS tunnel before any HTTP request.
                 lower = request.lower()
                 self.server.encrypted.append({
                     "line": request.split(b"\r\n", 1)[0].decode("ascii", "replace"),
@@ -182,6 +185,41 @@ class ManualQuotaProxyTests(unittest.TestCase):
                                              "management": False}])
         self.assertEqual(ambient.connect, [])
         self.assertFalse(keylog.exists())
+
+    def test_automatic_proxy_binds_identity_and_independent_leaf_pin(self):
+        cert = ssl.PEM_cert_to_DER_cert((self.root / "correct" / "certificate.pem").read_text())
+        pin = hashlib.sha256(cert).hexdigest()
+        proxy = self.proxy()
+        port = proxy.server_address[1]
+        with tempfile.TemporaryDirectory() as temporary, self.environment("correct"):
+            root = Path(temporary)
+            recovery.configure_automatic_proxy(root, port, pin)
+            policy = recovery._automatic_proxy(root)
+            self.assertEqual(recovery.automatic_proxy_status(root), "process_bound_tls_pin_required")
+            for changed in ({**policy, "owner": "0" * 64}, {**policy, "peer_sha256": "0" * 64}):
+                with self.assertRaises(RuntimeError):
+                    recovery._loopback_usage(port, "SYNTHETIC_ACCESS", "SYNTHETIC_ACCOUNT", policy=changed)
+            self.assertTrue(proxy.finished.wait(3))
+            self.assertEqual(len(proxy.connect), 1)
+            self.assertFalse(proxy.encrypted)
+            self.assertEqual(recovery._loopback_usage(port, "SYNTHETIC_ACCESS", "SYNTHETIC_ACCOUNT", policy=policy),
+                             {"rate_limit": {"allowed": True}})
+            self.assertEqual(len(proxy.encrypted), 1)
+            self.assertFalse(proxy.encrypted[0]["management"])
+            recovery._automatic_policy_path(root).write_bytes(b"{}")
+            self.assertEqual(recovery.automatic_proxy_status(root), "blocked")
+            recovery.configure_automatic_proxy(root, None, None)
+            self.assertEqual(recovery.automatic_proxy_status(root), "direct")
+
+    def test_automatic_proxy_enrollment_rejects_ambiguous_owners_and_missing_pins(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for pin in ("", None, "f" * 63, "z" * 64):
+                with self.assertRaises(ValueError):
+                    recovery.configure_automatic_proxy(root, 8123, pin)
+            with patch.object(recovery.launcher, "listener_pids", return_value={12, 13}), self.assertRaises(RuntimeError):
+                recovery.configure_automatic_proxy(root, 8123, "a" * 64)
+            self.assertEqual(recovery.automatic_proxy_status(root), "direct")
 
     def test_keylog_negative_control_sees_ambient_setting(self):
         if not hasattr(ssl.SSLContext, "keylog_filename"):

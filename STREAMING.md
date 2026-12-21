@@ -1,5 +1,25 @@
 # Streaming and live interaction
 
+## 2026-12-21 reviewed profile
+
+The [v8.1.33 profile](RUNTIME.md#build-and-install) preserves retry vetoes
+and bounded advice across matching layers. A qualified upstream Codex
+login rejection returns a sanitized renewal hint with
+`x-should-retry: false`. [One- and two-layer controls](tests/probe_auth_rejection.py)
+check a single upstream attempt for both streaming and nonstream requests.
+The [native cancellation fixtures](tests/probe_native_retry_cancel.py)
+exercise 429 and 503 responses. No unattended replay or fixed client retry
+budget is enabled.
+
+Read-only observations included longer successful controls and shorter
+noncompletions around the proposed 30-second boundary. A universal timeout
+is inconsistent with those samples. A gap bucket is not a wire trace.
+Neither the physical hop nor the cause of earlier EOFs, TLS failures and the
+isolated Windows 502 can be reconstructed from timing alone. Use the
+[aggregate view](SESSION_AUDIT.md#aggregate-incident-view) for new evidence.
+
+## Historical baselines
+
 Checked 2026-10-30 with Claude Code 2.1.314 and CLIProxyAPI 8.0.46. Claude Code remains the harness; OpenAI supplies model inference through the local HTTP bridge. Three different capabilities are often called “live stream”:
 
 | Capability | Current result | Protocol boundary |

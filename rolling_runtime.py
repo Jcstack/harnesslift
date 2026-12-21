@@ -40,6 +40,7 @@ RUNTIME_ENVIRONMENT = (
 def process_environment(*, observe_streams: bool = False) -> dict[str, str]:
     """Keep unrelated shell credentials out of managed loopback processes."""
     environment = {name: os.environ[name] for name in RUNTIME_ENVIRONMENT if name in os.environ}
+    environment["HARNESSLIFT_LIMIT_PROVIDER_UPDATES"] = "1"
     environment["NO_PROXY"] = "127.0.0.1,localhost"
     environment["no_proxy"] = "127.0.0.1,localhost"
     if observe_streams and os.environ.get("CLAUDE_CODEX_STREAM_DIAGNOSTICS") == "1":
@@ -205,10 +206,28 @@ def model_rows(models: dict) -> str:
                 or not isinstance(item.get("effort"), str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", item["effort"])
                 for item in metadata)):
             raise RuntimeError("Invalid catalog effort metadata")
-        levels = [item["effort"] for item in metadata]
+        levels = [item["effort"] for item in metadata if item["effort"] not in ("persistent", "ultra")]
+        if not levels:
+            raise RuntimeError("Model lacks a fixed wire effort")
         model_rows.append(f'        - name: {json.dumps(model)}\n          max-context-length: {spec["context_window"]}\n'
                           f'          thinking:\n            levels: {json.dumps(levels)}')
     return "\n".join(model_rows)
+
+
+def model_capabilities(models: dict) -> dict:
+    """Bind mode and input support to the same generation as the model list."""
+    import reasoning_modes
+    model_rows(models)
+    result = {}
+    for model, spec in models.items():
+        levels = {entry["effort"] for entry in spec["supported_reasoning_levels"]}
+        modalities = spec.get("input_modalities", [])
+        base = spec.get("multi_agent_reasoning_effort")
+        result[model] = {"image": isinstance(modalities, list) and "image" in modalities,
+                         "persistent": model == reasoning_modes.PERSISTENT_MODEL and "persistent" in levels,
+                         "ultra_base": base if ("ultra" in levels and base in reasoning_modes.BASE_EFFORTS
+                                                   and base in levels) else ""}
+    return result
 
 
 def backend_config(runtime: Path, port: int, front_port: int, models: dict, key: str) -> str:
@@ -373,6 +392,7 @@ def restore_ingress(root: Path, runtime: Path, value: dict, models: dict,
     runtime_bundle.private_dir(generation_dir)
     key, backend_port = secrets.token_hex(32), free_port()
     api_profile.write_private(generation_dir / "key", key + "\n")
+    write(generation_dir / "capabilities.json", model_capabilities(models))
     api_profile.write_private(generation_dir / "config.yaml", backend_config(runtime, backend_port, port, models, key))
     fingerprint = hashlib.sha256(runtime_bundle.canonical({"bundle": identity, "models": models,
                                                            "quota_owner": "origin-v1"})).hexdigest()
@@ -473,6 +493,7 @@ def ensure(root: Path, base_runtime: Path, base: dict, models: dict, *, force: b
             runtime_bundle.private_dir(generation_dir)
             key, port = secrets.token_hex(32), free_port()
             api_profile.write_private(generation_dir / "key", key + "\n")
+            write(generation_dir / "capabilities.json", model_capabilities(models))
             api_profile.write_private(generation_dir / "config.yaml", backend_config(runtime, port, value["port"], models, key))
             proxy = bundle / manifest["binaries"]["proxy"]["file"]
             backend = start(proxy, ["--local-model", "-config", str(generation_dir / "config.yaml")],
@@ -515,8 +536,9 @@ def stop(root: Path) -> None:
     with launcher.service_lock():
         value = state(root)
         if value is None: return
-        active = endpoint_status(root, value).get("active", {})
-        if any(type(n) is not int or n != 0 for n in active.values()):
+        snapshot = endpoint_status(root, value)
+        active = snapshot.get("active", {})
+        if snapshot.get("origin_active", 0) != 0 or any(type(n) is not int or n != 0 for n in active.values()):
             raise RuntimeError("Managed requests are active; finish tasks before stopping")
         for row in value["generations"].values(): owned_stop(row)
         owned_stop(value)

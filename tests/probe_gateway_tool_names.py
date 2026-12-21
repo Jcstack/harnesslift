@@ -75,8 +75,20 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 tools = [tool for item in body.get("input", []) if item.get("type") == "additional_tools"
                          for tool in item.get("tools", [])]
+                if not tools and self.server.previous:
+                    # Before the deferred-tool backport these entries were
+                    # inline. The fixture still selects by instance prefix.
+                    tools = body.get("tools", [])
                 self.server.revealed = [(tool.get("name"), tool.get("description")) for tool in tools]
                 selected = [tool.get("name") for tool in tools if "0b9e7c1d" in str(tool.get("name", ""))]
+                # The stock readable-name translator uses an ordinal instead
+                # of an instance ID. Only accept this exact historical pair
+                # for the simulated old side. Actual dispatch must still
+                # reach the second original exactly once after handoff.
+                if self.server.previous and self.server.revealed == [
+                        ("mcp__github_create-branch", "Synthetic gateway tool"),
+                        ("mcp__github_create-branch_1", "Synthetic gateway tool")]:
+                    selected = ["mcp__github_create-branch_1"]
                 name, args = (selected[0] if len(selected) == 1 else "unknown_fixture"), {}
             arguments = json.dumps(args)
             item = {"id": "item_fixture", "type": "function_call", "call_id": f"call_{step}",
@@ -166,6 +178,7 @@ for line in sys.stdin:
             "behavesAs": "claude-sonnet-5-5"}], "replaceBuiltInOptions": True}}), encoding="utf-8")
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server.requests, server.revealed = [], []
+        server.previous = previous is not None
         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
         env = isolated_environment(root)
         env.update(CLAUDE_CONFIG_DIR=str(config), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",

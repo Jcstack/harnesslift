@@ -110,7 +110,10 @@ def main():
                         rolling_runtime.ensure(root, base_runtime, base, {MODEL: SPEC})
                         return 0
 
-                    with patch.object(launcher, "helper_output") as verify, \
+                    # This is a local lifecycle fixture. Host PAC, bypass
+                    # settings or proxy availability belong in policy tests.
+                    with patch.object(autostart, "macos_proxy_settings", return_value=({}, {})), \
+                         patch.object(launcher, "helper_output") as verify, \
                          patch.object(launcher, "bridge_start", side_effect=synthetic_start) as restart:
                         assert autostart.run_once(root) == 0
                     verify.assert_called_once_with("verify")

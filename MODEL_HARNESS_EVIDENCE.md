@@ -1,5 +1,23 @@
 # Coding quality: model, harness and translation
 
+## Versioned comparisons on 2026-12-21
+
+| Source and task version | Vendor-reported scores | Interpretation |
+| --- | --- | --- |
+| [OpenAI GPT-6.3 Astra](https://openai.com/index/introducing-gpt-6-3-astra/), Terminal-Bench 4.1 | GPT-6.3 Astra 67.3%, Claude Opus 5.5 65.8%, Claude Fable 5.2 65.8%, Gemini 4 Neon 61.2% | One publisher's comparison under its evaluation setup |
+| [Anthropic Claude Opus 5.5](https://www.anthropic.com/claude-opus-5-5/), Terminal-Bench 4.0 | Opus 5.5 xhigh 66.4%, GPT-6 Astra high 57.9% | Different tasks, effort and GPT revision from the first row |
+
+Keep each result within its own version and harness. The community
+[Terminal-Bench maintenance report](https://www.tbench.ai/news/terminal-bench-2-1)
+describes corrections in 28 of 89 earlier tasks, illustrating the effect of
+test quality and revision drift. For a repeatable comparison, pin task images,
+harness and scorer versions, publish resource constraints and retries, and
+retain failures. Neither publication measures this adapter. The
+[seven offline controls](HARNESS_PILOT.md) separate acceptance quality
+from provider access and preserve earlier local samples below.
+
+## Earlier evidence
+
 Checked 2026-10-30. This record asks whether an observed difference between GPT/Codex and Claude in coding comes from the model, the agent harness, or this Anthropic-to-Responses bridge. Those are separate variables. No public benchmark below evaluates **this exact Claude Code → CLIProxyAPI → GPT-6.1 Sol** configuration on a representative coding suite.
 
 Rechecked the three headline comparisons on 2026-11-02: the published

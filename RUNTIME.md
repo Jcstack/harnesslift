@@ -1,5 +1,10 @@
 # Reviewed runtime rollout
 
+**2026-12-21 profile** — [Build, migrate and roll back](#build-and-install)
+with the pinned v8.1.33 source and versioned controllers. The dated operator
+records below describe earlier installations. They establish only the version
+and scope named in each record.
+
 The launcher can keep a fixed, authenticated TLS endpoint for new Claude Code
 sessions while replacing translator processes behind it. Existing sessions on
 the original direct service keep their listener and tasks. The original service
@@ -183,29 +188,91 @@ crash recovery, cache isolation and a safe migration for the existing origin.
 
 ## Build and install
 
-Use a trusted build from the candidate workflow, or reproduce its pinned source,
-reviewed patches, `go mod verify`, unit/contract tests and Go build commands in
-[candidate-proxy.yml](.github/workflows/candidate-proxy.yml). Its runtime bundle
-contains two executables and a manifest, with platform, upstream revision,
-patch/source hashes and binary hashes. It contains no runtime data. Hash checks
-establish consistency with that manifest, not an independent publisher signature;
-build/download provenance still matters.
+### Current source profile
 
-To pack binaries from the reviewed build:
+A normal `./install.sh` or `py -3 install.py` builds this profile. To run
+the contract checks first, use a fresh, private output directory.
 
 ```text
-python runtime_bundle.py --proxy /path/to/cli-proxy-api --ingress /path/to/bridge-ingress --output /private/empty-bundle-directory
-claude-codex bridge upgrade /private/empty-bundle-directory
-claude-codex bridge status
-claude-codex --model sol
+python build_runtime.py --output runtime-bundle --check
+python install.py --runtime-bundle runtime-bundle
+harnesslift bridge status
+harnesslift models
 ```
 
-Install matching launcher source before activating a new source lock. On
-Windows the bundle uses native `.exe` files; the packer accepts the actual build
-paths. A mismatched platform, patch/source lock, binary checksum or path is
-rejected before changing the chosen runtime. Installed bundles are immutable
-directories identified by the manifest hash. They never overwrite a running
-executable, which also supports Windows file locking.
+Use `python3` or `py -3` where appropriate. A first login uses
+`harnesslift codex-login`. Consult [the mode guide](REASONING_MODES.md)
+before using `--persistent` or `--ultra`.
+
+[CLIProxyAPI v8.1.33](https://github.com/router-for-me/CLIProxyAPI/tree/eaa493953b0e41801e6db03d7deda2367e3f0bab)
+is pinned to commit `eaa493953b0e41801e6db03d7deda2367e3f0bab`.
+[build_runtime.py](build_runtime.py) checks the tag tarball's SHA-256 before
+extracting regular files into a private directory. It needs Git and Go 1.26.10+
+or downloads a hash-pinned Go 1.27.5 from the official distribution for this
+build. macOS needs the Command Line Tools. Go modules come from the public
+Go module proxy or an existing cache. Both builds use read-only module files
+and run `go mod verify`. The [upstream MIT notice](upstream/CLIProxyAPI-LICENSE)
+ships with the installation.
+
+The reviewed source lock covers four patches and the gateway sources.
+
+| Component | Contract |
+| --- | --- |
+| [Messages](upstream/patches/v8.1.33-messages.patch) | Deferred definitions, model-visible names, search and citation replay, strict tool validation, stream boundaries |
+| [Executors](upstream/patches/v8.1.33-executor.patch) | Loopback TLS, effort, compaction, stream and request observations, retry advice and error fidelity |
+| [Modes](upstream/patches/v8.1.33-modes.patch) | Main-turn Persistent conversion and isolation tests |
+| [Handlers](upstream/patches/v8.1.33-handlers.patch) | Auth rejection, cancellation, request scope and unused provider checks |
+| [Ingress](gateway/) | Model and modality admission, account holds, process identity, backend switch and drain |
+
+`--check` covers the relevant Claude, Codex, OpenAI-compatible, gateway and
+helper packages. Add `--all-executors` for every executor, including unrelated
+third-party providers. [The current CI workflow](.github/workflows/candidate-proxy.yml)
+builds from source and uses [disposable two-hop fixtures](tests/reviewed_install.py).
+Earlier patch series and explicitly historical workflows reproduce older
+experiments. Applying them on top of this stack would change the source lock.
+
+- `--source-archive PATH` accepts the pinned tag tarball. The module cache and
+  compiler are still required for a fully offline build.
+- `--runtime-bundle PATH` selects a trusted local build. The manifest checks
+  platform, source digests and both binary hashes. It cannot authenticate
+  the builder. Never pack arbitrary executables as reviewed code.
+- By default the same reviewed proxy runs as origin and translator.
+  `--archive PATH` selects the matching, checksum-verified stock origin
+  explicitly. Direct calls to that origin lack the added guards.
+  `--upstream-only` opts out of the managed runtime and its two mode flags.
+  An existing managed selection cannot be silently downgraded.
+
+### Upgrade and rollback
+
+A full install replaces the origin executable and bootstraps versioned
+controllers. Finish foreground sessions, resumable jobs still running,
+background tasks and direct clients. Stop each running service using
+`harnesslift bridge stop` and, if in use, `harnesslift api bridge stop`.
+Do not delete state files to bypass an idle check. A public Git push never
+updates a private installation. The first migration and changes to the
+bootstrap, module layout, origin or listener require this idle procedure.
+
+```text
+python install.py --controllers-only
+python install.py --rollback-controller
+```
+
+These are **alternative** operations on a versioned install. Specify the
+original `--root` for a custom installation. The bootstrap loads one verified
+source archive into each interpreter. Late imports in that interpreter use
+the same bytes. Publication checks the bootstrap, entry points, file set and
+runtime source lock under the service and account locks. One atomic selector
+records the current and previous generations. The installer keeps at most
+eight verified archives of up to 4 MiB each, retaining both selected entries.
+It refuses to retire unverifiable content. Already-running processes
+keep their loaded bytes for late imports. Controller rollback changes neither listener nor
+account. The first cold install also modifies wrappers and binaries and
+restores owned files on handled failures. It cannot guarantee atomic recovery
+of every file after abrupt power loss. Keep a private backup before migration.
+
+A compatible `harnesslift bridge upgrade BUNDLE` switches the translator behind
+the existing ingress. It does not replace the origin, listener, Python loader
+or account grant. Verify `harnesslift bridge status` before and after.
 
 A previously selected bundle remains usable when launcher source is updated:
 its private selection must still match the entire immutable manifest and both

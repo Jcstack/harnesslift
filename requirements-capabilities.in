@@ -1,4 +1,4 @@
-mcp==2.3.0
+mcp==2.4.0
 Pillow==13.0.0
-pypdf==6.21.4
+pypdf==7.4.2
 websockets==17.4

@@ -1,5 +1,15 @@
 # Longitudinal session audit
 
+## Aggregate incident view
+
+`harnesslift diagnostics --summary --hours 1` reports aggregate signals for
+each layer. Add `--tracked --include-children` only for an existing private
+audit target. The summary excludes timestamps, identifiers, account names,
+paths and raw event text. Counts of login-rejection mentions can exceed
+the number of requests. Keep the origin, managed and client reports
+separate. The status, stream end, gap bucket and cancellation reason answer
+different questions. A missing record cannot certify success.
+
 The operator's long-running conversation remains active while this read-only
 audit inspects its available main and child logs. Nothing is sent to a model,
 written to a transcript, or uploaded. No service is started or restarted, and

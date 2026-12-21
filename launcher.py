@@ -199,7 +199,9 @@ def claude_environment(port: int, key: str, model: str,
     # This route translates to Codex/Responses and has no verified Anthropic
     # server safeguard results. Keep auto mode's native client classifier;
     # an explicit operator setting still wins. This does not bypass checks.
-    environment.setdefault("CLAUDE_CODE_AUTO_MODE_SERVER", "0")
+    import reasoning_modes
+    reasoning_modes.auto_review(environment)
+    reasoning_modes.apply_headers(environment, None)
     # The user chose a private local gateway. Disable optional Anthropic
     # telemetry/survey traffic by default using the documented host control;
     # ordinary tools, plugins and the WebFetch safety check remain available.
@@ -238,7 +240,10 @@ def native_compaction_options(environment: dict[str, str], arguments: list[str],
             forwarded.append(argument)
     if enabled:
         files = manifest.get("source", {}).get("files", {}) if manifest else {}
-        if route != "subscription" or "upstream/patches/native-compaction-v2.patch" not in files:
+        import runtime_bundle
+        if route != "subscription" or not (
+                "upstream/patches/native-compaction-v2.patch" in files or
+                runtime_bundle.supports_modes((manifest or {}).get("source", {}))):
             raise RuntimeError("Native compaction requires the reviewed subscription runtime with its V2 patch; upgrade the runtime first")
         if environment.get("CLAUDE_CODE_GATEWAY_HINT_HEADERS") != "1":
             raise RuntimeError("Native compaction requires CLAUDE_CODE_GATEWAY_HINT_HEADERS=1")
@@ -457,10 +462,10 @@ def stop_process(process: subprocess.Popen | None) -> None:
         process.wait()
 
 
-def runtime_directory(route: str = "subscription") -> Path:
+def runtime_directory(route: str = "subscription", *, root: Path | None = None) -> Path:
     if route not in ("subscription", "api"):
         raise RuntimeError("Unknown bridge route")
-    directory = ROOT / ("runtime-api" if route == "api" else "runtime")
+    directory = (root or ROOT) / ("runtime-api" if route == "api" else "runtime")
     if directory.is_symlink():
         raise RuntimeError("Runtime directory must not be a symlink")
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -472,8 +477,8 @@ def runtime_directory(route: str = "subscription") -> Path:
 
 
 @contextmanager
-def service_lock(route: str = "subscription"):
-    directory = runtime_directory(route)
+def service_lock(route: str = "subscription", *, root: Path | None = None):
+    directory = runtime_directory(route, root=root)
     path = directory / "service.lock"
     if path.is_symlink():
         raise RuntimeError("Service lock must not be a symlink")
@@ -614,6 +619,9 @@ def origin_process_environment() -> dict[str, str]:
 
 def ensure_service(require_catalog: bool = True, route: str = "subscription") -> tuple[Path, dict, bool]:
     with service_lock(route) as runtime:
+        loader = sys.modules.get("_harnesslift_controller")
+        if loader is not None:
+            loader.ensure_current(ROOT)
         state = read_state(runtime)
         if state is not None:
             if state_is_live(runtime, state):
@@ -790,6 +798,7 @@ SETTINGS_NO_VALUE_OPTIONS = frozenset({
     "--fork-session", "--chrome", "--no-chrome", "--ide",
     "--disable-slash-commands", "--include-partial-messages", "--replay-user-messages",
     "--native-tools", "--no-native-tools", "--native-compaction", "--no-native-compaction",
+    "--ultra", "--persistent", "--persistence",
 })
 SETTINGS_PROTECTED_ENV = frozenset({
     "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS",
@@ -943,9 +952,20 @@ def compose_launch_settings(base: dict, custom: dict) -> dict:
 
 def run_session(mode: str, selected: str, claude_args: list[str], claude: str,
                 route: str = "subscription", *, explicit_model: bool = True) -> int:
+    import reasoning_modes
     custom_settings = None
+    reasoning = None
     if mode == "claude":
         custom_settings, claude_args = extract_launch_settings(claude_args)
+        reasoning, claude_args = reasoning_modes.extract(claude_args)
+        if reasoning:
+            reasoning_modes.check_controls(reasoning, route, custom_settings, claude_args)
+            reasoning_modes.require_client(claude)
+            if reasoning == "persistent" and not explicit_model:
+                selected = reasoning_modes.PERSISTENT_MODEL
+            import runtime_bundle
+            selection = runtime_bundle.selected(ROOT)
+            reasoning_modes.require_mode_runtime(ROOT, selection[1] if selection else None)
         if custom_settings is not None and "model" in custom_settings and not explicit_model:
             selected = custom_settings["model"]
             explicit_model = True
@@ -975,19 +995,29 @@ def run_session(mode: str, selected: str, claude_args: list[str], claude: str,
     if managed_enabled:
         import accounts
         import rolling_runtime
-    lock = accounts.switch_lock(ROOT, wait_seconds=30) if managed_enabled else nullcontext()
+    if reasoning and not managed_enabled:
+        raise RuntimeError("The reviewed runtime is no longer selected")
+    lock = accounts.switch_lock(ROOT, wait_seconds=30) if managed_enabled or reasoning else nullcontext()
     with lock:
         model_info = helper_output("prepare", selected, environment=environment).split("\t")
         if len(model_info) != 5:
             raise RuntimeError("Model helper returned an invalid result")
         model, context, compact, settings, catalog_json = model_info
+        if managed_enabled:
+            models, verify = managed_catalog(state)
+            verify_prepared_model_settings(catalog_json, Path(settings), models)
+        if reasoning:
+            if resume_without_model:
+                raise ValueError("Specify --model when resuming a session without a known model in a reasoning mode")
+            if not isinstance(models, dict) or not isinstance(models.get(model), dict):
+                raise RuntimeError("The selected model is missing from the verified catalog")
+            custom_settings, effort_args = reasoning_modes.mode_settings(reasoning, model, models[model], custom_settings)
+            claude_args = [*effort_args, *claude_args]
         if custom_settings is not None:
             # Reject structural or window conflicts before any managed handoff
             # or copying a key into a per-launch settings file.
             compose_launch_settings(json.loads(Path(settings).read_text()), custom_settings)
         if managed_enabled:
-            models, verify = managed_catalog(state)
-            verify_prepared_model_settings(catalog_json, Path(settings), models)
             managed = rolling_runtime.ensure(ROOT, runtime, state, models, before_publish=verify)
     if route == "subscription":
         import autostart
@@ -1014,6 +1044,18 @@ def run_session(mode: str, selected: str, claude_args: list[str], claude: str,
     if managed:
         import runtime_bundle
         manifest = runtime_bundle.selected(ROOT)[1]
+    if reasoning:
+        if not managed or rolling_runtime.endpoint_status(ROOT, managed).get("catalog_guard") is not True:
+            raise RuntimeError("Reasoning modes require the reviewed ingress. Install the current runtime while idle")
+        reasoning_modes.require_mode_runtime(ROOT, manifest)
+    if reasoning == "persistent":
+        reasoning_modes.apply_headers(claude_environment_values, reasoning)
+        print("Persistent mode requested for main turns. The Codex origin manages a 24-hour budget. "
+              "Fixed /effort changes do not apply until you relaunch without --persistent.", file=sys.stderr)
+    elif reasoning == "ultra":
+        reasoning_modes.apply_headers(claude_environment_values, reasoning, effort_args[1])
+        print(f"Ultra requests Claude Code workflows with {effort_args[1]} reasoning. "
+              "Claude controls delegation and permission checks. Workflow policies still apply.", file=sys.stderr)
     claude_args = native_compaction_options(claude_environment_values, claude_args, route, manifest)
     if managed or custom_settings is not None:
         import rolling_runtime
@@ -1049,10 +1091,14 @@ def run_session(mode: str, selected: str, claude_args: list[str], claude: str,
         capability_flags, claude_args = capabilities.launch_flags(ROOT, directory, Path.cwd(), claude_args, route)
     model_flags = [] if resume_without_model else ["--model", model]
     command = [claude, *capability_flags, "--settings", str(settings_path), *model_flags, *claude_args]
+    return execute_client(command, claude_environment_values)
+
+
+def execute_client(command: list[str], claude_environment_values: dict) -> int:
     if platform.system() != "Windows":
         # Replace the Python launcher so tmux sees Claude Code as the foreground process.
         # The localhost service is independent and must remain alive for background agents.
-        os.execvpe(claude, command, claude_environment_values)
+        os.execvpe(command[0], command, claude_environment_values)
     claude_process = None
     try:
         claude_process = subprocess.Popen(
@@ -1086,11 +1132,14 @@ def main() -> int:
         print("Commands: harnesslift (recommended), claude-codex (compatible alias).")
         print("Usage: harnesslift [api] [--model MODEL_ID|sol|astra|terra|luna] [Claude Code options]")
         print("Subscription: harnesslift codex-login; harnesslift models; harnesslift usage.")
+        print("Use harnesslift account reauth to renew an existing Codex subscription login.")
         print("Independent accounts: harnesslift account login ALIAS; account check ALIAS; account use ALIAS; account list.")
         print("Direct OpenAI API: harnesslift api key set; harnesslift api models; harnesslift api --model sol.")
         print("Run harnesslift [api] bridge start | status | stop to manage each private localhost service.")
-        print("macOS/Windows login recovery: harnesslift autostart enable | status | disable.")
+        print("macOS/Linux/Windows login recovery: harnesslift autostart enable | status | disable.")
         print("Reviewed runtime: harnesslift bridge upgrade BUNDLE | rollback | reload; replaced backends drain.")
+        print("Subscription modes: --persistent (GPT-6.3 Astra, reviewed runtime) or --ultra (Claude workflows).")
+        print("Also accepted: --effort persistent or --effort ultra. Choose one mode per launch.")
         print("Inside Claude Code, use /model, /effort, and /autocompact normally.")
         print("Optional native capabilities: harnesslift tools install | status | enable | disable (Python 3.11+).")
         print("Use --no-native-tools to omit them for one launch; --native-tools explicitly enables them with strict MCP config.")

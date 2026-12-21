@@ -1,5 +1,16 @@
 # MCP names and permission identity
 
+## Current gateway scope
+
+The v8.1.33 profile checks deterministic shortening and distinct names at
+the model boundary. [Gateway checks](tests/probe_gateway_tool_names.py)
+include the pinned proxy's ordinal suffixes, dynamic tool lists and
+[real-client synthetic calls](tests/probe_mcp_alias_gateway.py).
+An identity already lost before the Messages request cannot be reconstructed
+from a shortened name. Pre-client aliasing, permission translation and
+rewriting retained plugin schemas remain experimental. No existing MCP
+configuration or session record is rewritten.
+
 An isolated test of Claude Code 2.1.316 found an MCP name collision before the
 HTTP bridge: a single synthetic server exposes the distinct MCP tool names
 `lookup.fixture` and `lookup_fixture`. Claude presents both under the same

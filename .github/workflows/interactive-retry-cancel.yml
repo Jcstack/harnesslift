@@ -42,7 +42,7 @@ jobs:
           python - <<'PY'
           import subprocess
           import runtime_bundle
-          for name in runtime_bundle.PATCHES:
+          for name in runtime_bundle.LEGACY_PATCHES:
               patch = runtime_bundle.SOURCE / 'upstream' / 'patches' / name
               subprocess.run(['git', '-C', 'upstream-source', 'apply', str(patch)], check=True)
           PY
@@ -93,7 +93,7 @@ jobs:
           python - <<'PY'
           import subprocess
           import runtime_bundle
-          for name in runtime_bundle.PATCHES:
+          for name in runtime_bundle.LEGACY_PATCHES:
               patch = runtime_bundle.SOURCE / 'upstream' / 'patches' / name
               subprocess.run(['git', '-C', 'upstream-source', 'apply', str(patch)], check=True)
           PY

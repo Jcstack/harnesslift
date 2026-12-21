@@ -1,5 +1,16 @@
 # Subscription prompt-cache audit
 
+## 2026-12-21 update
+
+The current gate checks [stable tools and request prefixes](tests/probe_toolsearch_cache_batch.py),
+[dynamic discovery](tests/probe_dynamic_toolsearch.py), ordinary effort
+changes and reported counters through real Claude clients and fake origins.
+It introduces no automatic comparison calls, TTL overrides, synthetic cache
+pricing or account-shared keys. A matching prefix does not measure a provider
+cache hit. Separate the original account samples below from new fixtures.
+[Persistent](REASONING_MODES.md) adds a clock and a per-launch scope, which
+can change prefixes and cannot guarantee reuse across modes or relaunches.
+
 Initial controlled check: 2026-11-01. Claude Code remains the harness. These
 requests use synthetic references through the installed subscription route,
 without a project API key or a user transcript.
